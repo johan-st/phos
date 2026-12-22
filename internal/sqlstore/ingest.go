@@ -151,11 +151,18 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 		last[[2]string{traceKey(p), p.ID}] = i
 	}
 	var changes []cachedRow
-	traces := map[string]bool{}
+	// A nil entry marks a changed trace that needs its stored siblings.
+	traces := make(map[string]*newTrace)
 	buckets := map[projection.Key]*projection.Cell{}
 	var lookup, insert *sql.Stmt
 	if s.session == nil {
 		var err error
+		if len(last) > 1 {
+			traces, err = newSQLiteTraces(ctx, tx, last)
+			if err != nil {
+				return nil, err
+			}
+		}
 		lookup, err = tx.PrepareContext(ctx, `SELECT raw FROM dashboard_spans WHERE trace=$1 AND id=$2 AND hi IS NULL`)
 		if err != nil {
 			return nil, err
@@ -186,7 +193,11 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 		}
 		id := traceKey(p)
 		old := pg.current[[2]string{id, p.ID}]
-		if s.session == nil {
+		if fresh := traces[id]; fresh != nil {
+			if e = fresh.add(p, raw); e != nil {
+				return nil, e
+			}
+		} else if s.session == nil {
 			e = lookup.QueryRowContext(ctx, id, p.ID).Scan(&old)
 			if e != nil && !errors.Is(e, sql.ErrNoRows) {
 				return nil, e
@@ -221,17 +232,25 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 		if e = updateBucket(ctx, tx, buckets, p, 1); e != nil {
 			return nil, e
 		}
-		traces[id] = true
+		if _, known := traces[id]; !known {
+			traces[id] = nil
+		}
 	}
 	if err := pg.flush(ctx, tx, seq); err != nil {
 		return nil, err
 	}
-	for id := range traces {
-		spans, e := readStoredTrace(ctx, tx, id, seq)
-		if e != nil {
-			return nil, e
+	for id, fresh := range traces {
+		var members []phos.Snapshot
+		if fresh != nil {
+			members = fresh.spans
+		} else {
+			var err error
+			members, err = readStoredTrace(ctx, tx, id, seq)
+			if err != nil {
+				return nil, err
+			}
 		}
-		raw, e := json.Marshal(projection.Summarize(spans))
+		raw, e := json.Marshal(projection.Summarize(members))
 		if e != nil {
 			return nil, e
 		}

@@ -15,7 +15,10 @@ import (
 	"github.com/johan-st/phos/storage"
 )
 
-const maxTraceBytes = 50 * 1024 * 1024
+const (
+	maxTraceBytes = 50 * 1024 * 1024
+	maxTraceSpans = 25_000
+)
 
 func traceKey(p phos.Snapshot) string {
 	if p.TraceID != "" {
@@ -39,7 +42,7 @@ func readStoredTrace(ctx context.Context, db interface {
 			return nil, err
 		}
 		size += len(raw)
-		if size > maxTraceBytes || len(out) >= 25000 {
+		if size > maxTraceBytes || len(out) >= maxTraceSpans {
 			return out, storage.ErrLimit
 		}
 		p, e := tracejsonl.Unmarshal(raw)
