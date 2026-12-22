@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 type jaegerQuerySource struct {
@@ -129,7 +130,7 @@ func (s *jaegerQuerySource) Visit(ctx context.Context, q searchQuery, w sourceSt
 	if err != nil {
 		return true, err
 	}
-	for i, g := range feedGroups(spans) {
+	for i, g := range projection.Groups(spans) {
 		if i >= 200 {
 			return true, errSourceLimit
 		}
@@ -317,7 +318,7 @@ func (s *jaegerQuerySource) read(ctx context.Context, path string, params url.Va
 							}
 							span.Attrs = append(span.Attrs, slog.String("otel.status_code", label))
 						}
-						svc, _ := spanNames(span)
+						svc, _ := projection.SpanNames(span)
 						if svc != "" {
 							span.Name = svc + ":" + p.Name
 						}

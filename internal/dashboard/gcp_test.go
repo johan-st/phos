@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 	"golang.org/x/oauth2"
 )
 
@@ -68,7 +69,7 @@ func TestGCPDecodingPreservesIdentityTimingLabelsAndErrorValues(t *testing.T) {
 		t.Fatalf("names/errors: %+v", spans)
 	}
 	attrs := map[string]string{}
-	flattenAttrs(root.Attrs, "", attrs)
+	projection.FlattenAttrs(root.Attrs, "", attrs)
 	if attrs["custom"] != "retained" || attrs["/http/status_code"] != "200" || attrs["http.status_code"] != "200" || attrs["gcp.project_id"] != trace.Project {
 		t.Fatalf("attributes: %v", attrs)
 	}
@@ -241,6 +242,9 @@ func TestGCPLivePrioritizesRecentPagesAndResumesBacklog(t *testing.T) {
 	key := "gcp:live:" + source.identity()
 	previous := GCPImportReport{From: old.Add(-gcpOverlap).UnixMilli(), To: old.UnixMilli(), NextPage: "history-page", Pages: 4}
 	raw, _ := json.Marshal(previous)
+	if err := store.bindOrigin(ctx, source.origin(), ""); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.ingest(ctx, nil, key, string(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +295,9 @@ func TestGCPLiveRecentPendingResumesAndStaleWindowRefreshes(t *testing.T) {
 		key := "gcp:recent:" + source.identity()
 		previous := GCPImportReport{From: now.Add(-age - gcpOverlap).UnixMilli(), To: now.Add(-age).UnixMilli(), NextPage: "pending"}
 		raw, _ := json.Marshal(previous)
+		if err := store.bindOrigin(ctx, source.origin(), ""); err != nil {
+			t.Fatal(err)
+		}
 		if err := store.ingest(ctx, nil, key, string(raw)); err != nil {
 			t.Fatal(err)
 		}
@@ -504,7 +511,8 @@ func TestGCPArchiveServesSearchAndDetailOffline(t *testing.T) {
 
 func TestGCPPageReplaysCommittedPrefixAfterStorageFailure(t *testing.T) {
 	ctx := context.Background()
-	_, store, _ := storedApp(t)
+	_, store, path := storedApp(t)
+	db := fixtureDB(t, path)
 	start := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 	trace := gcpFixture(start, "request")
 	template := trace.Spans[0]
@@ -515,7 +523,7 @@ func TestGCPPageReplaysCommittedPrefixAfterStorageFailure(t *testing.T) {
 		trace.Spans = append(trace.Spans, span)
 	}
 	// Force failure in the second batch after the first 256 spans committed.
-	if _, err := store.db.Exec(`CREATE TRIGGER fail_gcp BEFORE INSERT ON dashboard_spans WHEN NEW.id='000000000000012c' BEGIN SELECT RAISE(FAIL,'fixture'); END`); err != nil {
+	if _, err := db.Exec(`CREATE TRIGGER fail_gcp BEFORE INSERT ON dashboard_spans WHEN NEW.id='000000000000012c' BEGIN SELECT RAISE(FAIL,'fixture'); END`); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -533,17 +541,17 @@ func TestGCPPageReplaysCommittedPrefixAfterStorageFailure(t *testing.T) {
 		t.Fatalf("page advanced after failed batch: %+v %v", saved, err)
 	}
 	var count int
-	if err := store.db.QueryRow(`SELECT count(*) FROM dashboard_spans`).Scan(&count); err != nil || count != 256 {
+	if err := db.QueryRow(`SELECT count(*) FROM dashboard_spans`).Scan(&count); err != nil || count != 256 {
 		t.Fatalf("committed prefix: %d %v", count, err)
 	}
-	if _, err := store.db.Exec(`DROP TRIGGER fail_gcp`); err != nil {
+	if _, err := db.Exec(`DROP TRIGGER fail_gcp`); err != nil {
 		t.Fatal(err)
 	}
 	finished, err := store.importGCP(ctx, source, report)
 	if err != nil || !finished.Complete || finished.Pages != 1 || finished.Observations != 300 || calls != 2 {
 		t.Fatalf("replay: %+v %d %v", finished, calls, err)
 	}
-	if err := store.db.QueryRow(`SELECT count(*) FROM dashboard_spans`).Scan(&count); err != nil || count != 300 {
+	if err := db.QueryRow(`SELECT count(*) FROM dashboard_spans`).Scan(&count); err != nil || count != 300 {
 		t.Fatalf("replay duplicated revisions: %d %v", count, err)
 	}
 }

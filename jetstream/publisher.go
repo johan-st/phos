@@ -1,0 +1,153 @@
+// Package jetstream transports versioned Phos snapshots over NATS JetStream.
+// The caller owns the NATS connection. An archive name is a single subject token.
+package jetstream
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/tracejsonl"
+	"github.com/johan-st/phos/storage"
+	"github.com/nats-io/nats.go"
+	js "github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	StreamName     = "PHOS_SPANS"
+	prefix         = "phos.spans.v1."
+	previousHeader = "Phos-Previous"
+)
+
+var validArchive = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
+
+type stream struct {
+	js.JetStream
+	js.Stream
+	archive    string
+	subject    string
+	max        int
+	generation string
+}
+
+func open(ctx context.Context, nc *nats.Conn, archive string) (*stream, error) {
+	if !validArchive.MatchString(archive) {
+		return nil, errors.New("invalid archive name")
+	}
+	j, err := js.New(nc)
+	if err != nil {
+		return nil, err
+	}
+	st, err := j.Stream(ctx, StreamName)
+	if errors.Is(err, js.ErrStreamNotFound) {
+		st, err = j.CreateStream(ctx, js.StreamConfig{Name: StreamName, Subjects: []string{prefix + "*"}, Storage: js.FileStorage, Retention: js.LimitsPolicy, MaxAge: 7 * 24 * time.Hour})
+		if errors.Is(err, js.ErrStreamNameAlreadyInUse) {
+			st, err = j.Stream(ctx, StreamName)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := st.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg := info.Config
+	if cfg.Storage != js.FileStorage || cfg.Retention != js.LimitsPolicy || cfg.NoAck {
+		return nil, errors.New("PHOS_SPANS requires file storage, limits retention and publish acknowledgments")
+	}
+	limit := int(nc.MaxPayload())
+	if cfg.MaxMsgSize > 0 {
+		limit = min(limit, int(cfg.MaxMsgSize))
+	}
+	return &stream{j, st, archive, prefix + archive, limit, info.Created.UTC().Format(time.RFC3339Nano)}, nil
+}
+
+type Publisher struct{ source *stream }
+
+var _ storage.Sink = (*Publisher)(nil)
+
+func NewPublisher(ctx context.Context, nc *nats.Conn, archive string) (*Publisher, error) {
+	s, err := open(ctx, nc, archive)
+	if err != nil {
+		return nil, err
+	}
+	return &Publisher{s}, nil
+}
+
+// WriteBatch splits at snapshot boundaries. After an acknowledged prefix,
+// storage.PartialWriteError identifies where a retry should resume.
+func (p *Publisher) WriteBatch(ctx context.Context, spans []phos.Snapshot) (err error) {
+	written := 0
+	defer func() {
+		if err != nil && written > 0 {
+			err = &storage.PartialWriteError{Written: written, Err: err}
+		}
+	}()
+	// Leave space for the NATS protocol headers including the maximum sequence.
+	limit := p.source.max - 256
+	var payload []byte
+	for i, span := range spans {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if span.ID == "" {
+			return fmt.Errorf("%w: missing span ID", storage.ErrInvalidBatch)
+		}
+		raw, err := tracejsonl.Marshal(span)
+		if err != nil {
+			return err
+		}
+		if len(raw)+1 > limit {
+			return fmt.Errorf("%w: snapshot exceeds JetStream payload budget", storage.ErrLimit)
+		}
+		if len(payload)+len(raw)+1 > limit {
+			if err = p.publish(ctx, payload); err != nil {
+				return err
+			}
+			written = i
+			payload = nil
+		}
+		payload = append(append(payload, raw...), '\n')
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	return p.publish(ctx, payload)
+}
+
+// The stream sequence is global. Carry the preceding sequence for this subject
+// so unrelated archives never create false gaps. Optimistic concurrency makes
+// the link valid even when publishers race.
+func (p *Publisher) publish(ctx context.Context, data []byte) error {
+	s := p.source
+	id := uuid.NewString()
+	for attempt := 0; attempt < 32; attempt++ {
+		var prev uint64
+		last, err := s.Stream.GetLastMsgForSubject(ctx, s.subject)
+		if err == nil {
+			prev = last.Sequence
+		} else if !errors.Is(err, js.ErrMsgNotFound) {
+			return err
+		}
+		msg := nats.NewMsg(s.subject)
+		msg.Data = data
+		msg.Header.Set(previousHeader, strconv.FormatUint(prev, 10))
+		_, err = s.PublishMsg(ctx, msg, js.WithExpectStream(StreamName), js.WithExpectLastSequencePerSubject(prev), js.WithMsgID(id))
+		var api *js.APIError
+		if !errors.As(err, &api) || api.ErrorCode != js.JSErrCodeStreamWrongLastSequence {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * time.Millisecond):
+		}
+	}
+	return errors.New("JetStream publish contention")
+}

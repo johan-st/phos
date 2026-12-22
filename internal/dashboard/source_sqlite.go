@@ -7,12 +7,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/sqliteuri"
 	"github.com/johan-st/phos/internal/tracejsonl"
 	_ "modernc.org/sqlite"
 )
@@ -72,7 +74,7 @@ func (s *sqliteQuerySource) connection() (*sql.DB, error) {
 	if s.db != nil {
 		_ = s.db.Close()
 	}
-	u := url.URL{Scheme: "file", Path: s.path}
+	u := sqliteuri.File(s.path)
 	v := url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(1000)"}}
 	u.RawQuery = v.Encode()
 	db, err := sql.Open("sqlite", u.String())
@@ -80,6 +82,10 @@ func (s *sqliteQuerySource) connection() (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
+	// A retained Windows file handle prevents the upstream writer replacing its database.
+	if runtime.GOOS == "windows" {
+		db.SetMaxIdleConns(0)
+	}
 	s.db = db
 	s.file = info
 	s.epoch = uuid.NewString()
@@ -111,7 +117,7 @@ func (s *sqliteQuerySource) Stamp(ctx context.Context) (stamp sourceStamp, err e
 	}
 	s.first = first
 	s.last = last
-	return sourceStamp{s.epoch, last}, nil
+	return sourceStamp{Epoch: s.epoch, MaxSeq: last}, nil
 }
 func (s *sqliteQuerySource) validate(ctx context.Context, w sourceStamp) error {
 	got, err := s.Stamp(ctx)

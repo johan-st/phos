@@ -11,21 +11,27 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/storage"
 )
 
 const searchPageSize = 100
 const searchMaxSummaries = 10000
 const searchMaxTraceBytes = 50 * 1024 * 1024
 
-var errSourceLimit = errors.New("source candidate or trace-size limit reached")
-var errSourceChanged = errors.New("source changed; refresh the query")
+var errSourceLimit = storage.ErrLimit
+var errSourceChanged = storage.ErrSourceChanged
 
-type searchQuery struct {
-	From, To, Window                                int64
-	Text, Service, Operation, TraceID, Errors, Sort string
-	MinDuration, MaxDuration                        int64
-	Attributes                                      map[string]string
-}
+type traceSummary = storage.Summary
+type timeBucket = storage.Bucket
+type bucketStats = storage.BucketStats
+type latencyBucket = storage.LatencyBucket
+type facetValue = storage.FacetValue
+type searchFacet = storage.Facet
+type searchAggregates = storage.Aggregates
+type searchQuery = storage.Query
+type sourceStamp = storage.Revision
+
+const durationBinCount = storage.DurationBinCount
 
 func parseSearchQuery(raw string, now time.Time) (searchQuery, error) {
 	v, err := url.ParseQuery(raw)
@@ -94,11 +100,12 @@ func parseSearchQuery(raw string, now time.Time) (searchQuery, error) {
 	return q, nil
 }
 
-type sourceStamp struct {
-	Epoch  string
-	MaxSeq int64
-}
 type sourceHealth struct {
+	Lag            uint64 `json:"ingestion_lag"`
+	Checkpoint     uint64 `json:"checkpoint"`
+	CacheAvailable bool   `json:"cache_available"`
+	Incomplete     bool   `json:"incomplete"`
+	BackendError   string `json:"backend_error,omitempty"`
 	Kind           string `json:"kind"`
 	Notice         string `json:"notice,omitempty"`
 	LastSuccess    int64  `json:"last_success_ms"`
@@ -122,66 +129,6 @@ type querySource interface {
 	Close() error
 }
 
-type traceSummary struct {
-	TraceID    string  `json:"trace_id"`
-	Name       string  `json:"name"`
-	Service    string  `json:"service"`
-	Operation  string  `json:"operation"`
-	Start      float64 `json:"start_ms"`
-	End        float64 `json:"end_ms"`
-	Duration   float64 `json:"duration_ms"`
-	Spans      int     `json:"span_count"`
-	Events     int     `json:"event_count"`
-	Errors     int     `json:"error_count"`
-	RootStatus string  `json:"root_status"`
-	Incomplete bool    `json:"incomplete"`
-}
-type timeBucket struct {
-	From            int64                 `json:"from_ms"`
-	To              int64                 `json:"to_ms"`
-	Spans           int                   `json:"spans"`
-	Errors          int                   `json:"errors"`
-	DurationCounts  [durationBinCount]int `json:"duration_counts"`
-	UnknownDuration int                   `json:"unknown_duration"`
-	Stats           *bucketStats          `json:"stats,omitempty"`
-}
-type bucketStats struct {
-	Services   searchFacet `json:"services"`
-	Operations searchFacet `json:"operations"`
-	Samples    int64       `json:"samples"`
-	P50        float64     `json:"p50_ms"`
-	P95        float64     `json:"p95_ms"`
-	P99        float64     `json:"p99_ms"`
-}
-type latencyBucket struct {
-	To    float64 `json:"to_ms"`
-	Count int64   `json:"count"`
-}
-type facetValue struct {
-	Value string `json:"value"`
-	Count int    `json:"count"`
-}
-type searchFacet struct {
-	Values []facetValue `json:"values"`
-	Other  int          `json:"other"`
-}
-type searchAggregates struct {
-	BucketVersion   int                       `json:"bucket_version"`
-	BucketWidth     int64                     `json:"bucket_width_ms"`
-	DurationBounds  [durationBinCount]float64 `json:"duration_bounds_ms"`
-	HeatmapMax      int                       `json:"heatmap_max"`
-	UnknownDuration int                       `json:"unknown_duration"`
-	Services        searchFacet               `json:"services"`
-	Operations      searchFacet               `json:"operations"`
-	Traces          int                       `json:"traces"`
-	Spans           int                       `json:"spans"`
-	Errors          int                       `json:"errors"`
-	ErrorTraces     int                       `json:"error_traces"`
-	P50             float64                   `json:"p50_ms"`
-	P95             float64                   `json:"p95_ms"`
-	Buckets         []timeBucket              `json:"buckets"`
-	Latency         []latencyBucket           `json:"latency"`
-}
 type searchCoverage struct {
 	From          int64  `json:"from_ms"`
 	To            int64  `json:"to_ms"`

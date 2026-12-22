@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"sort"
 	"strconv"
@@ -15,15 +14,15 @@ import (
 	"sync"
 	"time"
 
-	hdr "github.com/HdrHistogram/hdrhistogram-go"
 	"github.com/google/uuid"
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 type searchJob struct {
 	result                           *storedResults
 	disposed                         bool
-	serviceCounts, operationCounts   facetCounts
+	serviceCounts, operationCounts   projection.FacetCounts
 	mu                               sync.Mutex
 	id, key                          string
 	refresh                          string
@@ -128,7 +127,7 @@ func (s *searchService) job(raw string) (*searchJob, int, error) {
 			j.mu.Unlock()
 			reuse := running || (q.Window == 0 && v.Get("refresh") == j.refresh) || (q.Window > 0 && now.Sub(j.started) < 5*time.Second)
 			if !running && q.Window == 0 {
-				if store, ok := s.source.(*dashboardStore); ok {
+				if store, ok := s.source.(archiveSource); ok {
 					ctx, cancel := context.WithTimeout(s.ctx, time.Second)
 					latest, err := store.Stamp(ctx)
 					cancel()
@@ -160,7 +159,7 @@ func (s *searchService) job(raw string) (*searchJob, int, error) {
 		}
 	}
 	timeout := 5 * time.Second
-	if _, ok := s.source.(*dashboardStore); ok {
+	if _, ok := s.source.(archiveSource); ok {
 		timeout = time.Minute
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
@@ -171,95 +170,6 @@ func (s *searchService) job(raw string) (*searchJob, int, error) {
 	s.wg.Add(1)
 	go func() { defer s.wg.Done(); defer cancel(); s.run(ctx, j) }()
 	return j, 0, nil
-}
-func spanNames(s phos.Snapshot) (string, string) {
-	service, operation, ok := strings.Cut(s.Name, ":")
-	if !ok {
-		operation = s.Name
-		service = ""
-	}
-	for _, a := range s.Attrs {
-		if a.Key == "service.name" {
-			service = a.Value.String()
-		}
-		if a.Key == "operation" {
-			operation = a.Value.String()
-		}
-	}
-	return service, operation
-}
-func flattenAttrs(attrs []slog.Attr, prefix string, out map[string]string) {
-	for _, a := range attrs {
-		v := a.Value.Resolve()
-		if v.Kind() == slog.KindGroup {
-			flattenAttrs(v.Group(), prefix+a.Key+".", out)
-		} else {
-			out[prefix+a.Key] = v.String()
-		}
-	}
-}
-func matchSpan(s phos.Snapshot, q searchQuery) bool {
-	n := s.TimeStart.UnixMilli()
-	if n < q.From || n >= q.To {
-		return false
-	}
-	svc, op := spanNames(s)
-	if q.Service != "" && !strings.EqualFold(svc, q.Service) || q.Operation != "" && op != q.Operation {
-		return false
-	}
-	attrs := map[string]string{}
-	flattenAttrs(s.Attrs, "", attrs)
-	for k, v := range q.Attributes {
-		if got, ok := attrs[k]; !ok || got != v {
-			return false
-		}
-	}
-	return feedMatches(feedGroup{TraceID: s.TraceID, Spans: []phos.Snapshot{s}}, feedFilters{Query: q.Text})
-}
-func summarize(spans []phos.Snapshot) traceSummary {
-	g := feedGroups(spans)[0]
-	t := traceSummary{TraceID: g.TraceID, Name: g.Name, Start: wireMillis(g.StartedAt), End: wireMillis(g.EndedAt), Duration: float64(g.EndedAt.Sub(g.StartedAt)) / float64(time.Millisecond), Spans: len(g.Spans), RootStatus: "unknown"}
-	ids := map[string]bool{}
-	for _, p := range g.Spans {
-		ids[p.ID] = true
-	}
-	rootFound := false
-	hasRoot := false
-	for _, p := range g.Spans {
-		hasRoot = hasRoot || p.ParentID == ""
-	}
-	for _, p := range g.Spans {
-		if feedFailed(p) {
-			t.Errors++
-		}
-		t.Events += len(p.Events)
-		if p.ParentID != "" && !ids[p.ParentID] {
-			t.Incomplete = true
-		}
-		if !rootFound && (p.ParentID == "" || !hasRoot && !ids[p.ParentID]) {
-			rootFound = true
-			t.Service, t.Operation = spanNames(p)
-			if p.ParentID == "" {
-				for _, a := range p.Attrs {
-					switch a.Key {
-					case "http.status_code", "http.response.status_code", "status_code":
-						t.RootStatus = "HTTP " + a.Value.String()
-					case "otel.status_code":
-						if t.RootStatus == "unknown" {
-							t.RootStatus = a.Value.String()
-						}
-					}
-				}
-				if feedFailed(p) {
-					t.RootStatus = "error"
-				}
-			}
-		}
-	}
-	if !rootFound {
-		t.Incomplete = true
-	}
-	return t
 }
 func (s *searchService) run(ctx context.Context, j *searchJob) {
 	select {
@@ -272,7 +182,7 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 		j.mu.Unlock()
 		return
 	}
-	if store, ok := s.source.(*dashboardStore); ok {
+	if store, ok := s.source.(archiveSource); ok {
 		store.runQuery(ctx, j)
 		return
 	}
@@ -280,14 +190,14 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 	j.mu.Lock()
 	j.stamp = w
 	j.mu.Unlock()
-	hist := hdr.New(1, 3600000000000, 3)
-	buckets, step := overviewBuckets(j.query.From, j.query.To)
-	stats := make([]bucketAccumulator, len(buckets))
+	hist := projection.NewHistogram()
+	buckets, step := projection.Buckets(j.query.From, j.query.To)
+	stats := make([]projection.Accumulator, len(buckets))
 	j.mu.Lock()
 	j.aggregates.Buckets = buckets
 	j.aggregates.BucketVersion = 1
 	j.aggregates.BucketWidth = step
-	j.aggregates.DurationBounds = durationBounds
+	j.aggregates.DurationBounds = projection.DurationBounds
 	j.mu.Unlock()
 	if err == nil {
 		var limited bool
@@ -295,24 +205,21 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 			if e := ctx.Err(); e != nil {
 				return e
 			}
-			groups := feedGroups(spans)
+			groups := projection.Groups(spans)
 			if len(groups) == 0 {
 				return nil
 			}
 			spans = groups[0].Spans
-			t := summarize(spans)
+			t := projection.Summarize(spans)
 			j.mu.Lock()
 			defer j.mu.Unlock()
 			j.coverage.Scanned++
-			if j.query.TraceID != "" && t.TraceID != j.query.TraceID {
-				return nil
-			}
-			if t.Duration < float64(j.query.MinDuration) || j.query.MaxDuration > 0 && t.Duration > float64(j.query.MaxDuration) || j.query.Errors == "with" && t.Errors == 0 || j.query.Errors == "without" && t.Errors > 0 {
+			if !projection.SummaryMatches(t, j.query) {
 				return nil
 			}
 			matched := []phos.Snapshot{}
 			for _, p := range spans {
-				if matchSpan(p, j.query) {
+				if projection.MatchSpan(p, j.query) {
 					matched = append(matched, p)
 				}
 			}
@@ -331,20 +238,20 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 			}
 			for _, p := range matched {
 				j.aggregates.Spans++
-				failed := feedFailed(p)
+				failed := projection.Failed(p)
 				if failed {
 					j.aggregates.Errors++
 				}
 				i := int(p.TimeStart.UnixMilli()/step - j.query.From/step)
-				j.aggregates.Buckets[i].addSpan(p)
-				stats[i].addSpan(p)
+				projection.AddSpan(&j.aggregates.Buckets[i], p)
+				stats[i].AddSpan(p)
 				if !p.TimeEnd.IsZero() && !p.TimeEnd.Before(p.TimeStart) {
 					d := max(int64(1), p.TimeEnd.Sub(p.TimeStart).Microseconds())
 					_ = hist.RecordValue(min(d, 3600000000000))
 				}
-				svc, op := spanNames(p)
-				j.serviceCounts.add(svc)
-				j.operationCounts.add(op)
+				svc, op := projection.SpanNames(p)
+				j.serviceCounts.Add(svc)
+				j.operationCounts.Add(op)
 				if len(j.services) < 1000 && len(svc) <= 256 {
 					j.services[svc] = true
 				}
@@ -352,7 +259,7 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 					j.operations[op] = true
 				}
 				attrs := map[string]string{}
-				flattenAttrs(p.Attrs, "", attrs)
+				projection.FlattenAttrs(p.Attrs, "", attrs)
 				for k := range attrs {
 					if len(j.attributes) < 1000 && len(k) <= 256 {
 						j.attributes[k] = true
@@ -375,26 +282,8 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 	} else if j.coverage.SourceLimited {
 		j.coverage.Reason = "Source search is bounded; upstream sampling and retention are unknown"
 	}
-	j.aggregates.P50 = float64(hist.ValueAtQuantile(50)) / 1000
-	finishBucketStats(j.aggregates.Buckets, stats)
-	j.aggregates.P95 = float64(hist.ValueAtQuantile(95)) / 1000
-	// Fixed logarithmic display bins, independent of the number of stored spans.
-	for bound := int64(100); bound <= 10000000000000; bound *= 10 {
-		count := int64(0)
-		for _, b := range hist.Distribution() {
-			if b.To <= bound && b.To > bound/10 {
-				count += b.Count
-			}
-		}
-		if bound == 100 {
-			for _, b := range hist.Distribution() {
-				if b.To <= 10 {
-					count += b.Count
-				}
-			}
-		}
-		j.aggregates.Latency = append(j.aggregates.Latency, latencyBucket{float64(bound) / 1000, count})
-	}
+	projection.FinishBucketStats(j.aggregates.Buckets, stats)
+	projection.FinishHistogram(&j.aggregates, hist)
 	sort.Slice(j.summaries, func(i, k int) bool {
 		a, b := j.summaries[i], j.summaries[k]
 		switch j.query.Sort {
@@ -447,8 +336,8 @@ func (s *searchService) frame(j *searchJob, offset int) searchFrame {
 	}
 	agg := j.aggregates
 	if j.result == nil {
-		agg.Services = j.serviceCounts.result()
-		agg.Operations = j.operationCounts.result()
+		agg.Services = j.serviceCounts.Result()
+		agg.Operations = j.operationCounts.Result()
 	}
 	for _, bucket := range agg.Buckets {
 		agg.UnknownDuration += bucket.UnknownDuration
@@ -546,6 +435,10 @@ func (a *App) handleMetadata(req requestMessage) responseMessage {
 	return queryResponse(req.ID, m)
 }
 
+type summaryCache interface {
+	CachedSummary(context.Context, string, sourceStamp) (traceSummary, bool)
+}
+
 type detailCursor struct {
 	Trace     string
 	Epoch     string
@@ -592,7 +485,7 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 	if len(spans) == 0 {
 		return errorResponse(req.ID, 404, "trace not available in source history")
 	}
-	groups := feedGroups(spans)
+	groups := projection.Groups(spans)
 	spans = groups[0].Spans
 	wire := make([]wireSpan, 0, len(spans))
 	for _, p := range spans {
@@ -607,8 +500,19 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 		return errorResponse(req.ID, 400, "invalid trace offset")
 	}
 	chunk := traceChunk{Schema: 3, Source: a.sourceID, Epoch: w.Epoch, TraceID: id, Revision: revision, Spans: []wireSpan{}, Reason: reason}
-	chunk.Summary = summarize(spans)
-	used := 0
+	var hit bool
+	if cached, ok := a.search.source.(summaryCache); ok && reason == "" {
+		chunk.Summary, hit = cached.CachedSummary(ctx, id, w)
+	}
+	if !hit {
+		chunk.Summary = projection.Summarize(spans)
+	}
+	// Reserve the envelope, summary and cursor in addition to the span payloads.
+	header, err := json.Marshal(chunk)
+	if err != nil {
+		return errorResponse(req.ID, 500, "encode trace summary")
+	}
+	used := len(header) + 512 + 2*len(id)
 	next := offset
 	for next < len(wire) {
 		b, _ := json.Marshal(wire[next])
@@ -616,10 +520,10 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 			chunk.Reason = "A span exceeds the message budget"
 			break
 		}
-		if used+len(b) > feedCompressedBytes {
+		if used+len(b) > feedCompressedBytes && next > offset {
 			break
 		}
-		used += len(b)
+		used += len(b) + 1
 		chunk.Spans = append(chunk.Spans, wire[next])
 		next++
 	}

@@ -2,6 +2,7 @@ package dashboard
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 func storedApp(t *testing.T) (*App, *dashboardStore, string) {
@@ -133,12 +135,12 @@ func TestDashboardBucketsMatchRawQueriesAndRevisions(t *testing.T) {
 	}
 }
 func TestDashboardProjectionAvoidsWholeBucketPayloadScan(t *testing.T) {
-	app, store, _ := storedApp(t)
+	app, store, path := storedApp(t)
 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	storeBatch(t, store, []phos.Snapshot{{ID: "a", TraceID: "a", Name: "svc:a", TimeStart: base.Add(time.Second), TimeEnd: base.Add(2 * time.Second)}})
 	// An interior payload is deliberately unreadable: overview must use stored
 	// summaries + buckets. A partial edge must actually attempt to decode it.
-	if _, err := store.db.Exec(`UPDATE dashboard_spans SET raw='invalid'`); err != nil {
+	if _, err := fixtureDB(t, path).Exec(`UPDATE dashboard_spans SET raw='invalid'`); err != nil {
 		t.Fatal(err)
 	}
 	raw := fmt.Sprintf("from=%d&to=%d", base.UnixMilli(), base.Add(2*time.Minute).UnixMilli())
@@ -172,20 +174,23 @@ func TestDashboardStoreAtomicCheckpointAndOldBuckets(t *testing.T) {
 	p.TimeEnd = base.Add(time.Hour)
 	storeBatch(t, store, []phos.Snapshot{p})
 	q, _ := parseSearchQuery(fmt.Sprintf("from=%d&to=%d", base.UnixMilli(), base.Add(2*time.Minute).UnixMilli()), time.Now())
-	r, e := newStoredResults(ctx, store.resultsDir)
+	agg, e := projection.Scan(ctx, store.backend, q, w, projection.Output{})
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer r.close()
-	agg := searchAggregates{}
-	agg.Buckets, agg.BucketWidth = overviewBuckets(q.From, q.To)
-	hist := newHistogram()
-	if e = store.projectedOverview(ctx, q, w, r, &agg, hist); e != nil {
-		t.Fatal(e)
+	if agg.P95 != 1 || agg.Spans != 1 {
+		t.Fatalf("old projection changed: %+v", agg)
 	}
-	if hist.ValueAtQuantile(95) != 1000 || agg.Spans != 1 {
-		t.Fatalf("old projection changed: %d %+v", hist.ValueAtQuantile(95), agg)
+}
+
+func fixtureDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 func TestDashboardNativeResumeAndSourceIsolation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "native.db")
@@ -321,12 +326,12 @@ func TestDashboardNativeFollowerWithoutBrowser(t *testing.T) {
 }
 func TestDashboardHistogramEncodingMatchesHDR(t *testing.T) {
 	rng := rand.New(rand.NewSource(18))
-	hist := newHistogram()
+	hist := projection.NewHistogram()
 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 10000; i++ {
 		d := int64(rng.Intn(3600000000)) * 1000
 		p := phos.Snapshot{TimeStart: base, TimeEnd: base.Add(time.Duration(d) * time.Microsecond)}
-		if !hist.ValuesAreEquivalent(min(max(d, 1), 3600000000000), histogramValue(p)) {
+		if !hist.ValuesAreEquivalent(min(max(d, 1), 3600000000000), projection.HistogramValue(p)) {
 			t.Fatalf("histogram encoding differs at %d", d)
 		}
 	}

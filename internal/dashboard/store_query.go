@@ -3,25 +3,17 @@ package dashboard
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 
-	"github.com/johan-st/phos"
-	"modernc.org/sqlite"
+	"github.com/johan-st/phos/internal/projection"
+	_ "modernc.org/sqlite"
 )
 
-func init() {
-	sqlite.MustRegisterDeterministicScalarFunction("dashboard_equal_fold", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-		a, _ := args[0].(string)
-		b, _ := args[1].(string)
-		if strings.EqualFold(a, b) {
-			return int64(1), nil
-		}
-		return int64(0), nil
-	})
+type archiveSource interface {
+	querySource
+	runQuery(context.Context, *searchJob)
 }
 
 // Results are disposable, disk-backed and isolated from the ingestion writer.
@@ -69,12 +61,7 @@ func (r *storedResults) add(ctx context.Context, t traceSummary, sort string) er
 	if err != nil {
 		return err
 	}
-	key := t.Start
-	if sort == "slowest" {
-		key = t.Duration
-	} else if sort == "errors" {
-		key = float64(t.Errors)
-	}
+	key := projection.SortValue(t, sort)
 	_, err = r.tx.ExecContext(ctx, `INSERT INTO matches VALUES(?,?,?)`, t.TraceID, key, raw)
 	if err == nil {
 		r.count++
@@ -138,113 +125,32 @@ func (r *storedResults) facet(ctx context.Context, kind string) (searchFacet, er
 	}
 	return out, rows.Err()
 }
-func summaryMatches(t traceSummary, q searchQuery) bool {
-	return (q.TraceID == "" || t.TraceID == q.TraceID) && t.Duration >= float64(q.MinDuration) && (q.MaxDuration == 0 || t.Duration <= float64(q.MaxDuration)) && (q.Errors != "with" || t.Errors > 0) && (q.Errors != "without" || t.Errors == 0)
-}
-func bucketCompatible(q searchQuery) bool {
-	return q.TraceID == "" && q.Text == "" && len(q.Attributes) == 0 && q.MinDuration == 0 && q.MaxDuration == 0 && (q.Errors == "" || q.Errors == "all")
-}
-
 func (s *dashboardStore) runQuery(ctx context.Context, j *searchJob) {
 	w, err := s.Stamp(ctx)
 	j.mu.Lock()
 	j.stamp = w
 	j.mu.Unlock()
 	var r *storedResults
-	agg := searchAggregates{BucketVersion: 1, DurationBounds: durationBounds, Latency: []latencyBucket{}}
-	agg.Buckets, agg.BucketWidth = overviewBuckets(j.query.From, j.query.To)
-	hist := newHistogram()
 	if err == nil {
 		r, err = newStoredResults(ctx, s.resultsDir)
 	}
 	scanned := 0
+	var agg searchAggregates
 	if err == nil {
-		if bucketCompatible(j.query) {
-			// Candidate IDs deduplicate traces across matching spans and time buckets.
-			var rows *sql.Rows
-			rows, err = s.db.QueryContext(ctx, `SELECT raw FROM dashboard_traces WHERE lo<=? AND (hi IS NULL OR hi>?) AND trace IN (SELECT trace FROM dashboard_spans WHERE start>=? AND start<? AND lo<=? AND (hi IS NULL OR hi>?) AND (?='' OR dashboard_equal_fold(service,?)) AND (?='' OR operation=?))`, w.MaxSeq, w.MaxSeq, j.query.From, j.query.To, w.MaxSeq, w.MaxSeq, j.query.Service, j.query.Service, j.query.Operation, j.query.Operation)
-			if err == nil {
-				for rows.Next() {
-					var raw []byte
-					var t traceSummary
-					if err = rows.Scan(&raw); err != nil {
-						break
-					}
-					if err = json.Unmarshal(raw, &t); err != nil {
-						break
-					}
-					if err = r.add(ctx, t, j.query.Sort); err != nil {
-						break
-					}
-					agg.Traces++
-					if t.Errors > 0 {
-						agg.ErrorTraces++
-					}
-					scanned++
-					if scanned%1000 == 0 {
-						j.mu.Lock()
-						j.coverage.Scanned = scanned
-						j.seq++
-						j.mu.Unlock()
-					}
-				}
-				if err == nil {
-					err = rows.Err()
-				}
-				rows.Close()
-			}
-			if err == nil {
-				err = s.projectedOverview(ctx, j.query, w, r, &agg, hist)
-			}
-		} else {
-			stats := make([]bucketAccumulator, len(agg.Buckets))
-			_, err = s.Visit(ctx, j.query, w, func(spans []phos.Snapshot) error {
+		agg, err = projection.Scan(ctx, s.backend, j.query, w, projection.Output{
+			Summary: func(t traceSummary) error {
 				scanned++
-				t := summarize(spans)
-				if !summaryMatches(t, j.query) {
-					return nil
-				}
-				matched := false
-				for _, p := range spans {
-					if !matchSpan(p, j.query) {
-						continue
-					}
-					matched = true
-					idx := int(p.TimeStart.UnixMilli()/agg.BucketWidth - j.query.From/agg.BucketWidth)
-					agg.Buckets[idx].addSpan(p)
-					stats[idx].addSpan(p)
-					agg.Spans++
-					if feedFailed(p) {
-						agg.Errors++
-					}
-					if !p.TimeEnd.IsZero() && !p.TimeEnd.Before(p.TimeStart) {
-						hist.RecordValue(min(max(int64(1), p.TimeEnd.Sub(p.TimeStart).Microseconds()), int64(3600000000000)))
-					}
-					svc, op := spanNames(p)
-					if e := r.facets(ctx, svc, op, 1); e != nil {
-						return e
-					}
-				}
-				if !matched {
-					return nil
-				}
-				if e := r.add(ctx, t, j.query.Sort); e != nil {
-					return e
-				}
-				agg.Traces++
-				if t.Errors > 0 {
-					agg.ErrorTraces++
-				}
 				if scanned%1000 == 0 {
 					j.mu.Lock()
 					j.coverage.Scanned = scanned
 					j.seq++
 					j.mu.Unlock()
 				}
-				return nil
-			})
-			finishBucketStats(agg.Buckets, stats)
-		}
+				return r.add(ctx, t, j.query.Sort)
+			},
+			Facets: func(svc, op string, n int) error { return r.facets(ctx, svc, op, n) },
+		})
+		s.backendStatus(err)
 	}
 	if err == nil {
 		err = r.finish(ctx)
@@ -256,12 +162,8 @@ func (s *dashboardStore) runQuery(ctx context.Context, j *searchJob) {
 		agg.Operations, err = r.facet(ctx, "operation")
 	}
 	if err == nil {
-		err = s.validate(ctx, w)
-	}
-	if err == nil {
 		err = ctx.Err()
 	}
-	finishHistogram(&agg, hist)
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.disposed {

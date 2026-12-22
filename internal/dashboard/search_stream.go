@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 type searchReplay struct {
@@ -41,12 +42,12 @@ type traceChange struct {
 func selectedTraceChange(items []phos.Snapshot, previous map[string][32]byte, base string) (traceChange, map[string][32]byte) {
 	out := traceChange{Schema: 3, Base: base, Upserts: []wireSpan{}, Removed: []string{}}
 	next := map[string][32]byte{}
-	groups := feedGroups(items)
+	groups := projection.Groups(items)
 	if len(groups) == 0 {
 		return out, next
 	}
 	items = groups[0].Spans
-	out.Summary = summarize(items)
+	out.Summary = projection.Summarize(items)
 	out.TraceID = out.Summary.TraceID
 	wire := make([]wireSpan, 0, len(items))
 	for _, p := range items {

@@ -23,14 +23,17 @@ const (
 )
 
 type Config struct {
-	Logger        *slog.Logger
-	DemoJaegerURL string
-	StoreDB       string
-	TraceDB       string
-	JaegerURL     string
-	GCPProject    string
-	GCPFilter     string
-	TraceExporter phos.Exporter
+	Storage            ArchiveConfig
+	NATS               bool
+	NATSURL, NATSCreds string
+	Logger             *slog.Logger
+	DemoJaegerURL      string
+	StoreDB            string
+	TraceDB            string
+	JaegerURL          string
+	GCPProject         string
+	GCPFilter          string
+	TraceExporter      phos.Exporter
 }
 
 // App serves the embedded dashboard and owns its queries and live subscriptions.
@@ -53,25 +56,36 @@ type dashboardStream struct {
 }
 
 func New(cfg Config) (*App, error) {
+	hasStore := cfg.StoreDB != "" || cfg.Storage.Driver == "postgres"
+	if cfg.NATS && (!hasStore || cfg.GCPProject != "" || cfg.TraceDB != "" || cfg.JaegerURL != "" || cfg.DemoJaegerURL != "") {
+		return nil, errors.New("NATS ingestion requires an archive and no other live input")
+	}
+	if cfg.Storage.Archive == "" {
+		cfg.Storage.Archive = "default"
+	}
 	if cfg.GCPFilter != "" && cfg.GCPProject == "" {
 		return nil, errors.New("GCP filter requires GCP project")
 	}
 	if cfg.GCPProject != "" {
-		if cfg.StoreDB == "" || cfg.TraceDB != "" || cfg.DemoJaegerURL != "" || cfg.JaegerURL != "" {
+		if !hasStore || cfg.TraceDB != "" || cfg.DemoJaegerURL != "" || cfg.JaegerURL != "" {
 			return nil, errors.New("GCP import requires StoreDB and no other live input")
 		}
 		if err := validateGCPProject(cfg.GCPProject); err != nil {
 			return nil, err
 		}
 	}
-	if cfg.DemoJaegerURL != "" && (cfg.StoreDB == "" || cfg.TraceDB != "" || cfg.JaegerURL != "") {
+	if cfg.DemoJaegerURL != "" && (!hasStore || cfg.TraceDB != "" || cfg.JaegerURL != "") {
 		return nil, errors.New("live demo import requires StoreDB and no other live input")
 	}
 	var source querySource
 	var err error
-	if cfg.StoreDB != "" {
+	if hasStore {
 		var store *dashboardStore
-		store, err = openDashboardStore(cfg.StoreDB)
+		writing := cfg.NATS || cfg.TraceDB != "" || cfg.DemoJaegerURL != "" || cfg.GCPProject != ""
+		store, err = cfg.Storage.open(context.Background(), cfg.StoreDB, writing)
+		if err == nil && cfg.NATS {
+			err = store.followNATS(cfg)
+		}
 		if err == nil && cfg.TraceDB != "" {
 			err = store.followNative(cfg.TraceDB)
 		}
@@ -81,7 +95,7 @@ func New(cfg Config) (*App, error) {
 		if err == nil && cfg.GCPProject != "" {
 			err = store.followGCP(cfg.GCPProject, cfg.GCPFilter)
 		}
-		if err == nil && cfg.TraceDB == "" && cfg.DemoJaegerURL == "" && cfg.GCPProject == "" {
+		if err == nil && !writing {
 			notice := "Dashboard archive; no live input configured"
 			if previous := store.Health().Notice; previous != "" {
 				notice += "; saved source notice: " + previous
@@ -101,7 +115,14 @@ func New(cfg Config) (*App, error) {
 		return nil, err
 	}
 	identity := cfg.TraceDB
-	if cfg.StoreDB != "" {
+	if cfg.Storage.Driver == "postgres" {
+		rev, e := source.Stamp(context.Background())
+		if e != nil {
+			source.Close()
+			return nil, errors.New("cannot identify PostgreSQL archive")
+		}
+		identity = "postgres:" + rev.Epoch
+	} else if cfg.StoreDB != "" {
 		identity = cfg.StoreDB
 	} else if cfg.JaegerURL != "" {
 		identity = cfg.JaegerURL

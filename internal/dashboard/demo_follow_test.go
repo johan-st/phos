@@ -30,6 +30,9 @@ func TestDemoFollowingFetchesRecentTracesBeforeBacklog(t *testing.T) {
 	key := "demo:live:" + originID(source.base.String())
 	previous := DemoImportReport{From: old.Add(-demoOverlap).UnixMilli(), To: old.UnixMilli(), Pending: [][2]int64{{old.Add(-time.Minute).UnixMilli(), old.UnixMilli()}}}
 	raw, _ := json.Marshal(previous)
+	if err = store.bindOrigin(ctx, "demo:"+originID(source.base.String()), ""); err != nil {
+		t.Fatal(err)
+	}
 	if err = store.ingest(ctx, nil, key, string(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +92,9 @@ func TestDemoRecentResumesPendingWindowUnlessStale(t *testing.T) {
 			previous := DemoImportReport{From: to.Add(-demoOverlap).UnixMilli(), To: to.UnixMilli(), Pending: [][2]int64{{to.Add(-time.Minute).UnixMilli(), to.UnixMilli()}}}
 			raw, _ := json.Marshal(previous)
 			key := "demo:recent:" + originID(source.base.String())
+			if err = store.bindOrigin(ctx, "demo:"+originID(source.base.String()), ""); err != nil {
+				t.Fatal(err)
+			}
 			if err = store.ingest(ctx, nil, key, string(raw)); err != nil {
 				t.Fatal(err)
 			}
@@ -127,6 +133,9 @@ func TestDemoFollowingYieldsBlockedBackfillToLiveRefresh(t *testing.T) {
 	key := "demo:live:" + originID(source.base.String())
 	previous := DemoImportReport{From: old.Add(-demoOverlap).UnixMilli(), To: old.UnixMilli()}
 	raw, _ := json.Marshal(previous)
+	if err = store.bindOrigin(ctx, "demo:"+originID(source.base.String()), ""); err != nil {
+		t.Fatal(err)
+	}
 	if err = store.ingest(ctx, nil, key, string(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -217,8 +226,9 @@ func TestDemoFollowingOverlapRevisionsRestartAndCatchUp(t *testing.T) {
 		t.Fatal("overlap duplicated unchanged spans")
 	}
 	var current, keys int
-	store.db.QueryRow(`SELECT count(*) FROM dashboard_spans WHERE hi IS NULL`).Scan(&current)
-	store.db.QueryRow(`SELECT count(*) FROM dashboard_checkpoints WHERE name LIKE 'demo:live:%'`).Scan(&keys)
+	db := fixtureDB(t, path)
+	db.QueryRow(`SELECT count(*) FROM dashboard_spans WHERE hi IS NULL`).Scan(&current)
+	db.QueryRow(`SELECT count(*) FROM dashboard_checkpoints WHERE name LIKE 'demo:live:%'`).Scan(&keys)
 	if current != 2 || keys != 1 {
 		t.Fatalf("spans/checkpoints: %d/%d", current, keys)
 	}

@@ -3,28 +3,64 @@ package dashboard
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/johan-st/phos"
-	"github.com/johan-st/phos/internal/tracejsonl"
+	"github.com/johan-st/phos/internal/projection"
+	"github.com/johan-st/phos/jetstream"
+	"github.com/johan-st/phos/storage"
+	"github.com/johan-st/phos/storage/postgres"
+	"github.com/johan-st/phos/storage/sqlite"
 )
 
-// dashboardStore owns its database. Native trace databases remain read-only inputs.
-// Each transaction publishes spans, summaries, projections and a checkpoint at
-// one sequence. Validity intervals keep existing query/detail cursors stable.
+// ArchiveConfig is shared by the server and historical import commands.
+type ArchiveConfig struct {
+	Driver  string
+	DSN     string
+	Archive string
+}
+
+func (cfg ArchiveConfig) open(ctx context.Context, path string, writing bool) (*dashboardStore, error) {
+	var backend storage.Store
+	var err error
+	kind := "dashboard sqlite"
+	switch cfg.Driver {
+	case "", "sqlite":
+		backend, err = sqlite.Open(path)
+	case "postgres":
+		kind = "dashboard postgres"
+		if cfg.Archive == "" {
+			cfg.Archive = "default"
+		}
+		if writing {
+			backend, err = postgres.Open(ctx, cfg.DSN, cfg.Archive)
+		} else {
+			backend, err = postgres.OpenReader(ctx, cfg.DSN, cfg.Archive)
+		}
+	default:
+		return nil, errors.New("unknown storage driver")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return wrapStore(ctx, backend, kind)
+}
+
+func openDashboardStore(path string) (*dashboardStore, error) {
+	return (ArchiveConfig{}).open(context.Background(), path, true)
+}
+
+// dashboardStore coordinates import lifetimes and disk-backed search results.
+// Persistence and projections belong to the selected archive.
 type dashboardStore struct {
-	db         *sql.DB
-	writer     sync.Mutex
+	backend    storage.Store
+	consumer   *jetstream.Consumer
+	origin     string
 	mu         sync.Mutex
 	health     sourceHealth
 	cancel     context.CancelFunc
@@ -32,332 +68,197 @@ type dashboardStore struct {
 	resultsDir string
 }
 
-func openDashboardStore(path string) (*dashboardStore, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	if err = os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
-		return nil, err
-	}
-	u := url.URL{Scheme: "file", Path: abs}
-	// Inspect existing files read-only before applying any connection pragmas.
-	if _, statErr := os.Stat(abs); statErr == nil {
-		probeURL := u
-		probeURL.RawQuery = "mode=ro"
-		probe, e := sql.Open("sqlite", probeURL.String())
-		if e != nil {
-			return nil, e
-		}
-		var tables, owned int
-		e = probe.QueryRow(`SELECT count(*),COALESCE(sum(name='dashboard_state'),0) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).Scan(&tables, &owned)
-		probe.Close()
-		if e != nil {
-			return nil, e
-		}
-		if tables > 0 && owned == 0 {
-			return nil, errors.New("dashboard database must be separate from existing databases")
-		}
-	} else if !os.IsNotExist(statErr) {
-		return nil, statErr
-	}
-	u.RawQuery = url.Values{"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "synchronous(FULL)"}}.Encode()
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(4)
-	s := &dashboardStore{db: db, health: sourceHealth{Kind: "dashboard sqlite", RetentionKnown: true}}
-	fail := func(e error) (*dashboardStore, error) { db.Close(); return nil, e }
-	// Refuse the agent writer's database, including when addressed through a symlink.
-	var legacy int
-	if err = db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='spans_v2'`).Scan(&legacy); err != nil {
+func wrapStore(ctx context.Context, backend storage.Store, kind string) (*dashboardStore, error) {
+	s := &dashboardStore{backend: backend, health: sourceHealth{Kind: kind, RetentionKnown: true}}
+	fail := func(err error) (*dashboardStore, error) { backend.Close(); return nil, err }
+	if err := s.refreshProgress(ctx, true); err != nil {
 		return fail(err)
 	}
-	if legacy != 0 {
-		return fail(errors.New("dashboard database must be separate from the agent trace database"))
-	}
-	_, err = db.Exec(`
- CREATE TABLE IF NOT EXISTS dashboard_state (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, epoch TEXT NOT NULL, seq INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT '', notice TEXT NOT NULL DEFAULT '');
- CREATE TABLE IF NOT EXISTS dashboard_spans (trace TEXT NOT NULL,id TEXT NOT NULL,lo INTEGER NOT NULL,hi INTEGER,start INTEGER NOT NULL,service TEXT NOT NULL,operation TEXT NOT NULL,raw BLOB NOT NULL,PRIMARY KEY(trace,id,lo));
- CREATE UNIQUE INDEX IF NOT EXISTS dashboard_spans_current ON dashboard_spans(trace,id) WHERE hi IS NULL;
- CREATE INDEX IF NOT EXISTS dashboard_spans_time ON dashboard_spans(start,lo,hi,trace);
- CREATE TABLE IF NOT EXISTS dashboard_traces (trace TEXT NOT NULL,lo INTEGER NOT NULL,hi INTEGER,raw BLOB NOT NULL,PRIMARY KEY(trace,lo));
- CREATE TABLE IF NOT EXISTS dashboard_buckets (start INTEGER NOT NULL,service TEXT NOT NULL,operation TEXT NOT NULL,lo INTEGER NOT NULL,hi INTEGER,raw BLOB NOT NULL,PRIMARY KEY(start,service,operation,lo));
- CREATE TABLE IF NOT EXISTS dashboard_checkpoints (name TEXT PRIMARY KEY, value TEXT NOT NULL);
- `)
-	if err != nil {
-		return fail(err)
-	}
-	_, err = db.Exec(`INSERT OR IGNORE INTO dashboard_state(id,version,epoch,seq) VALUES(1,1,?,0)`, uuid.NewString())
-	if err != nil {
-		return fail(err)
-	}
-	var version int
-	if err = db.QueryRow(`SELECT version,notice FROM dashboard_state WHERE id=1`).Scan(&version, &s.health.Notice); err != nil {
-		return fail(err)
-	}
-	if version != 1 {
-		return fail(fmt.Errorf("unsupported dashboard database version %d", version))
-	}
-	var updated string
-	if e := db.QueryRow(`SELECT value FROM dashboard_checkpoints WHERE name='updated_at'`).Scan(&updated); e == nil {
-		s.health.LastSuccess, _ = strconv.ParseInt(updated, 10, 64)
-	} else if !errors.Is(e, sql.ErrNoRows) {
-		return fail(e)
-	}
+	var err error
 	s.resultsDir, err = os.MkdirTemp("", "dashboard-results-")
 	if err != nil {
 		return fail(err)
 	}
 	return s, nil
 }
+
+// A reader may serve a different process's archive without a NATS connection.
+// Recover durable progress, including any known gap, from the database.
+func (s *dashboardStore) refreshProgress(ctx context.Context, initial bool) error {
+	var origin, notice string
+	if source, ok := s.backend.(interface {
+		Source(context.Context) (string, string, error)
+	}); ok {
+		var err error
+		origin, notice, err = source.Source(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	last, err := s.backend.Checkpoint(ctx, "updated_at")
+	if err != nil {
+		return err
+	}
+	updated, _ := strconv.ParseInt(last.Value, 10, 64)
+	progress, err := jetstream.SavedHealth(ctx, s.backend, origin)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if initial {
+		s.health.Notice = notice
+	}
+	s.health.LastSuccess = max(s.health.LastSuccess, updated)
+	if progress.Checkpoint > 0 {
+		s.health.Checkpoint = progress.Checkpoint
+		s.health.Incomplete = progress.Incomplete
+	}
+	return nil
+}
+
 func (s *dashboardStore) Close() error {
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.wg.Wait()
-	err := s.db.Close()
+	err := s.backend.Close()
 	return errors.Join(err, os.RemoveAll(s.resultsDir))
 }
-func (s *dashboardStore) Health() sourceHealth { s.mu.Lock(); defer s.mu.Unlock(); return s.health }
+
+func (s *dashboardStore) Health() sourceHealth {
+	s.mu.Lock()
+	h := s.health
+	s.mu.Unlock()
+	if s.consumer != nil {
+		status := s.consumer.Health()
+		h.Lag = status.Lag
+		h.Checkpoint = status.Checkpoint
+		h.Incomplete = status.Incomplete
+		h.CacheAvailable = status.CacheAvailable
+		h.LastSuccess = max(h.LastSuccess, status.LastSuccess)
+		if status.Error != "" {
+			h.Error = status.Error
+		}
+	}
+	if h.Incomplete {
+		h.Notice = "JetStream retention gap detected. Archive coverage is incomplete."
+	}
+	return h
+}
+
+func (s *dashboardStore) backendStatus(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.health.BackendError = ""
+	} else if !errors.Is(err, context.Canceled) {
+		s.health.BackendError = "archive operation failed"
+	}
+}
+
 func (s *dashboardStore) record(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, storage.ErrWriterLost) && s.cancel != nil {
+			s.cancel()
+		}
 		s.health.Error = err.Error()
 	} else {
 		s.health.Error = ""
 		s.health.LastSuccess = time.Now().UnixMilli()
 	}
 }
-func (s *dashboardStore) Stamp(ctx context.Context) (w sourceStamp, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT epoch,seq FROM dashboard_state WHERE id=1`).Scan(&w.Epoch, &w.MaxSeq)
-	return
-}
-func (s *dashboardStore) validate(ctx context.Context, w sourceStamp) error {
-	current, err := s.Stamp(ctx)
-	if err != nil {
-		return err
-	}
-	if current.Epoch != w.Epoch || current.MaxSeq < w.MaxSeq {
-		return errSourceChanged
-	}
-	return nil
-}
-func traceKey(p phos.Snapshot) string {
-	if p.TraceID != "" {
-		return p.TraceID
-	}
-	return p.ID
-}
-func readStoredTrace(ctx context.Context, db interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, id string, seq int64) (out []phos.Snapshot, err error) {
-	rows, err := db.QueryContext(ctx, `SELECT raw FROM dashboard_spans WHERE trace=? AND lo<=? AND (hi IS NULL OR hi>?) ORDER BY id`, id, seq, seq)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	size := 0
-	for rows.Next() {
-		var raw []byte
-		if err = rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		size += len(raw)
-		if size > searchMaxTraceBytes || len(out) >= feedMaxSpans {
-			return out, errSourceLimit
-		}
-		p, e := tracejsonl.Unmarshal(raw)
-		if e != nil {
-			return nil, e
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-func (s *dashboardStore) Trace(ctx context.Context, id string, w sourceStamp) ([]phos.Snapshot, error) {
-	if err := s.validate(ctx, w); err != nil {
-		return nil, err
-	}
-	return readStoredTrace(ctx, s.db, id, w.MaxSeq)
-}
-func (s *dashboardStore) Services(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT service FROM dashboard_spans WHERE hi IS NULL ORDER BY service LIMIT 1000`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var v string
-		if err = rows.Scan(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
-}
-func (s *dashboardStore) Visit(ctx context.Context, q searchQuery, w sourceStamp, visit func([]phos.Snapshot) error) (bool, error) {
-	if err := s.validate(ctx, w); err != nil {
-		return false, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT trace FROM dashboard_spans WHERE start>=? AND start<? AND lo<=? AND (hi IS NULL OR hi>?) AND (?='' OR trace=?) ORDER BY trace`, q.From, q.To, w.MaxSeq, w.MaxSeq, q.TraceID, q.TraceID)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			return false, err
-		}
-		spans, e := s.Trace(ctx, id, w)
-		if e != nil {
-			return false, e
-		}
-		if e = visit(spans); e != nil {
-			return false, e
-		}
-	}
-	return false, rows.Err()
-}
-func (s *dashboardStore) checkpoint(ctx context.Context, name string) (string, error) {
-	var v string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM dashboard_checkpoints WHERE name=?`, name).Scan(&v)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return v, err
+
+func (s *dashboardStore) Stamp(ctx context.Context) (sourceStamp, error) {
+	r, err := s.backend.Revision(ctx)
+	s.backendStatus(err)
+	return r, err
 }
 
-// One archive has one input origin. Mixing demo/native identities would make
-// trace-ID links ambiguous, so require a different archive rather than merge them.
-func (s *dashboardStore) bindOrigin(ctx context.Context, origin, notice string) error {
-	s.writer.Lock()
-	defer s.writer.Unlock()
-	result, err := s.db.ExecContext(ctx, `UPDATE dashboard_state SET origin=?,notice=? WHERE id=1 AND (origin='' OR origin=?)`, origin, notice, origin)
-	if err != nil {
-		return err
-	}
-	n, _ := result.RowsAffected()
-	if n != 1 {
-		return errors.New("dashboard database belongs to a different input; choose another database")
-	}
-	s.mu.Lock()
-	s.health.Notice = notice
-	s.mu.Unlock()
-	return nil
+func (s *dashboardStore) Trace(ctx context.Context, id string, r sourceStamp) ([]phos.Snapshot, error) {
+	out, err := s.backend.Trace(ctx, id, r)
+	s.backendStatus(err)
+	return out, err
 }
-func (s *dashboardStore) ingest(ctx context.Context, spans []phos.Snapshot, checkpoint, value string) error {
-	s.writer.Lock()
-	defer s.writer.Unlock()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+
+func (s *dashboardStore) CachedSummary(ctx context.Context, id string, r sourceStamp) (traceSummary, bool) {
+	if cached, ok := s.backend.(summaryCache); ok {
+		return cached.CachedSummary(ctx, id, r)
 	}
-	defer tx.Rollback()
-	var seq int64
-	if err = tx.QueryRowContext(ctx, `SELECT seq FROM dashboard_state WHERE id=1`).Scan(&seq); err != nil {
-		return err
+	return traceSummary{}, false
+}
+
+func (s *dashboardStore) Visit(ctx context.Context, q searchQuery, r sourceStamp, f func([]phos.Snapshot) error) (bool, error) {
+	return false, projection.Visit(ctx, s.backend, q, r, f)
+}
+
+func (s *dashboardStore) Services(ctx context.Context) ([]string, error) {
+	if b, ok := s.backend.(interface {
+		Services(context.Context) ([]string, error)
+	}); ok {
+		services, err := b.Services(ctx)
+		if err == nil && s.consumer == nil {
+			err = s.refreshProgress(ctx, false)
+		}
+		s.backendStatus(err)
+		return services, err
 	}
-	seq++
-	traces := map[string]bool{}
-	buckets := map[bucketKey]*storedBucket{}
-	for _, p := range spans {
-		if p.ID == "" {
-			return errors.New("span ID is required")
-		}
-		raw, e := tracejsonl.Marshal(p)
-		if e != nil {
-			return e
-		}
-		if len(raw) > searchMaxTraceBytes {
-			return errSourceLimit
-		}
-		id := traceKey(p)
-		var old []byte
-		e = tx.QueryRowContext(ctx, `SELECT raw FROM dashboard_spans WHERE trace=? AND id=? AND hi IS NULL`, id, p.ID).Scan(&old)
-		if e != nil && !errors.Is(e, sql.ErrNoRows) {
-			return e
-		}
-		if string(old) == string(raw) {
-			continue
-		}
-		if old != nil {
-			previous, e := tracejsonl.Unmarshal(old)
-			if e != nil {
-				return e
-			}
-			if e = updateBucket(ctx, tx, buckets, previous, -1); e != nil {
-				return e
-			}
-			if _, e = tx.ExecContext(ctx, `UPDATE dashboard_spans SET hi=? WHERE trace=? AND id=? AND hi IS NULL`, seq, id, p.ID); e != nil {
-				return e
-			}
-			// Multiple revisions of the same span in one input batch expose only its
-			// final state at this transaction's watermark.
-			if _, e = tx.ExecContext(ctx, `DELETE FROM dashboard_spans WHERE trace=? AND id=? AND lo=?`, id, p.ID, seq); e != nil {
-				return e
-			}
-		}
-		service, operation := spanNames(p)
-		if _, e = tx.ExecContext(ctx, `INSERT INTO dashboard_spans(trace,id,lo,start,service,operation,raw) VALUES(?,?,?,?,?,?,?)`, id, p.ID, seq, p.TimeStart.UnixMilli(), service, operation, raw); e != nil {
-			return e
-		}
-		if e = updateBucket(ctx, tx, buckets, p, 1); e != nil {
-			return e
-		}
-		traces[id] = true
+	return nil, errors.New("service listing unavailable")
+}
+
+func (s *dashboardStore) checkpoint(ctx context.Context, key string) (string, error) {
+	cp, err := s.backend.Checkpoint(ctx, key)
+	return cp.Value, err
+}
+
+func (s *dashboardStore) bindOrigin(ctx context.Context, origin, notice string) error {
+	s.mu.Lock()
+	same := s.origin == origin && s.health.Notice == notice
+	s.mu.Unlock()
+	if same {
+		return nil
 	}
-	for id := range traces {
-		spans, e := readStoredTrace(ctx, tx, id, seq)
-		if e != nil {
-			return e
-		}
-		raw, e := json.Marshal(summarize(spans))
-		if e != nil {
-			return e
-		}
-		if _, e = tx.ExecContext(ctx, `UPDATE dashboard_traces SET hi=? WHERE trace=? AND hi IS NULL`, seq, id); e != nil {
-			return e
-		}
-		if _, e = tx.ExecContext(ctx, `INSERT INTO dashboard_traces VALUES(?,?,NULL,?)`, id, seq, raw); e != nil {
-			return e
-		}
-	}
-	for k, b := range buckets {
-		raw, e := json.Marshal(b)
-		if e != nil {
-			return e
-		}
-		if _, e = tx.ExecContext(ctx, `UPDATE dashboard_buckets SET hi=? WHERE start=? AND service=? AND operation=? AND hi IS NULL`, seq, k.Start, k.Service, k.Operation); e != nil {
-			return e
-		}
-		if _, e = tx.ExecContext(ctx, `INSERT INTO dashboard_buckets VALUES(?,?,?,?,NULL,?)`, k.Start, k.Service, k.Operation, seq, raw); e != nil {
-			return e
-		}
-	}
-	if len(traces) > 0 {
-		if _, err = tx.ExecContext(ctx, `UPDATE dashboard_state SET seq=? WHERE id=1`, seq); err != nil {
-			return err
-		}
-	}
-	if checkpoint != "" {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO dashboard_checkpoints VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`, checkpoint, value); err != nil {
-			return err
-		}
-	}
-	if len(traces) > 0 {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO dashboard_checkpoints VALUES('updated_at',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`, strconv.FormatInt(time.Now().UnixMilli(), 10)); err != nil {
-			return err
-		}
-	}
-	err = tx.Commit()
+	_, err := s.backend.Ingest(ctx, storage.Batch{Source: origin, Notice: notice})
+	s.backendStatus(err)
 	if err == nil {
-		s.record(nil)
+		s.mu.Lock()
+		s.origin = origin
+		s.health.Notice = notice
+		s.mu.Unlock()
 	}
 	return err
 }
+
+func (s *dashboardStore) ingest(ctx context.Context, spans []phos.Snapshot, key, value string) error {
+	s.mu.Lock()
+	source := s.origin
+	s.mu.Unlock()
+	b := storage.Batch{Source: source, Spans: spans}
+	if key != "" {
+		b.Checkpoint = &storage.Checkpoint{Name: key, Value: value}
+	}
+	r, err := s.backend.Ingest(ctx, b)
+	s.backendStatus(err)
+	if err == nil {
+		s.mu.Lock()
+		s.health.Checkpoint = uint64(r.MaxSeq)
+		s.mu.Unlock()
+	}
+	s.record(err)
+	return err
+}
+
 func originID(path string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(path))) }
+
+// A failed page can replay the committed prefix. Only the last batch advances the cursor.
+func (s *dashboardStore) ingestPage(ctx context.Context, spans []phos.Snapshot, key, value string) error {
+	for len(spans) > 256 {
+		if err := s.ingest(ctx, spans[:256], "", ""); err != nil {
+			return err
+		}
+		spans = spans[256:]
+	}
+	return s.ingest(ctx, spans, key, value)
+}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 const feedMaxSpans = 25000
@@ -80,23 +81,17 @@ func toWireAttrs(attrs []slog.Attr) []wireAttr {
 	}
 	return out
 }
-func wireMillis(t time.Time) float64 {
-	if t.IsZero() {
-		return 0
-	}
-	return float64(t.UnixMilli()) + float64(t.Nanosecond()%1000000)/1e6
-}
 func toWireSpan(s phos.Snapshot) wireSpan {
 	trace := s.TraceID
 	if trace == "" {
 		trace = s.ID
 	}
-	w := wireSpan{ID: s.ID, TraceID: trace, ParentID: s.ParentID, Name: s.Name, Start: wireMillis(s.TimeStart), End: wireMillis(s.TimeEnd), StartTime: s.TimeStart.Format(time.RFC3339Nano), EndTime: s.TimeEnd.Format(time.RFC3339Nano), Kind: int(s.Kind), Failed: feedFailed(s), Attrs: toWireAttrs(s.Attrs), Events: []wireEvent{}, Errors: []wireError{}, Links: []wireLink{}}
+	w := wireSpan{ID: s.ID, TraceID: trace, ParentID: s.ParentID, Name: s.Name, Start: projection.Millis(s.TimeStart), End: projection.Millis(s.TimeEnd), StartTime: s.TimeStart.Format(time.RFC3339Nano), EndTime: s.TimeEnd.Format(time.RFC3339Nano), Kind: int(s.Kind), Failed: projection.Failed(s), Attrs: toWireAttrs(s.Attrs), Events: []wireEvent{}, Errors: []wireError{}, Links: []wireLink{}}
 	for _, e := range s.Events {
-		w.Events = append(w.Events, wireEvent{e.Name, wireMillis(feedEventTime(e.Time, s.TimeEnd)), toWireAttrs(e.Attrs)})
+		w.Events = append(w.Events, wireEvent{e.Name, projection.Millis(projection.EventTime(e.Time, s.TimeEnd)), toWireAttrs(e.Attrs)})
 	}
 	for _, e := range s.Errors {
-		w.Errors = append(w.Errors, wireError{feedError(e.Err), toWireAttrs(e.Attrs)})
+		w.Errors = append(w.Errors, wireError{projection.ErrorMessage(e.Err), toWireAttrs(e.Attrs)})
 	}
 	for _, l := range s.Links {
 		w.Links = append(w.Links, wireLink{l.TraceID, l.SpanID, toWireAttrs(l.Attrs)})

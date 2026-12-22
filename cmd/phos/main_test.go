@@ -95,3 +95,33 @@ func TestRunServesAndShutsDown(t *testing.T) {
 		t.Fatal("service did not shut down with an active SSE client")
 	}
 }
+
+func TestArchiveFlags(t *testing.T) {
+	env := map[string]string{
+		"PHOS_STORE": "postgres", "PHOS_ARCHIVE": "prod",
+		"PHOS_POSTGRES_DSN": "postgres://user:secret@localhost/phos",
+		"PHOS_NATS_URL":     "nats://user:secret@localhost",
+		"PHOS_NATS_CREDS":   "/secret.creds",
+	}
+	getenv := func(k string) string { return env[k] }
+	_, cfg, err := parseConfig([]string{"serve", "--nats"}, getenv, io.Discard)
+	if err != nil || cfg.Storage.Driver != "postgres" || cfg.Storage.Archive != "prod" || cfg.Storage.DSN != env["PHOS_POSTGRES_DSN"] ||
+		!cfg.NATS || cfg.NATSURL != env["PHOS_NATS_URL"] || cfg.NATSCreds != env["PHOS_NATS_CREDS"] {
+		t.Fatal("missing archive configuration", err)
+	}
+	_, cfg, err = parseConfig([]string{"--store", "sqlite", "--db", "existing.db", "--archive", "local"}, getenv, io.Discard)
+	if err != nil || cfg.Storage.Driver != "sqlite" || cfg.StoreDB != "existing.db" || cfg.NATS || cfg.Storage.Archive != "local" {
+		t.Fatal("flag override failed", err)
+	}
+	env["PHOS_JAEGER_URL"] = "http://user:secret@localhost"
+	var output strings.Builder
+	if err := run(context.Background(), []string{"--help"}, getenv, io.Discard, &output); err != nil || strings.Contains(output.String(), "secret") {
+		t.Fatal("unsafe help output", err)
+	}
+	delete(env, "PHOS_POSTGRES_DSN")
+	for _, args := range [][]string{{"--store", "postgres"}, {"--store", "unknown"}, {"--store", "sqlite", "--archive="}} {
+		if _, _, err := parseConfig(args, getenv, io.Discard); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+}

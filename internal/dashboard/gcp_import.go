@@ -9,6 +9,7 @@ import (
 )
 
 type GCPImportConfig struct {
+	Storage                   ArchiveConfig
 	Database, Project, Filter string
 	From, To                  time.Time
 }
@@ -24,7 +25,7 @@ type GCPImportReport struct {
 
 func ImportGCP(ctx context.Context, cfg GCPImportConfig) (GCPImportReport, error) {
 	report := GCPImportReport{From: cfg.From.UnixMilli(), To: cfg.To.UnixMilli()}
-	if cfg.Database == "" || report.From < 0 || report.To <= report.From || report.To > 9223372036854 {
+	if (cfg.Database == "" && cfg.Storage.Driver != "postgres") || report.From < 0 || report.To <= report.From || report.To > 9223372036854 {
 		return report, errors.New("database and valid absolute from/to range required")
 	}
 	source, err := newCloudTraceSource(ctx, cfg.Project, cfg.Filter)
@@ -32,7 +33,7 @@ func ImportGCP(ctx context.Context, cfg GCPImportConfig) (GCPImportReport, error
 		return report, err
 	}
 	defer source.Close()
-	store, err := openDashboardStore(cfg.Database)
+	store, err := cfg.Storage.open(ctx, cfg.Database, true)
 	if err != nil {
 		return report, err
 	}
@@ -82,6 +83,9 @@ func (s *dashboardStore) importGCPPage(ctx context.Context, source *cloudTraceSo
 	if report.Complete {
 		return report, nil
 	}
+	if err := s.bindOrigin(ctx, source.origin(), "Google Cloud Trace import in progress"); err != nil {
+		return report, err
+	}
 	raw, _ := json.Marshal(report)
 	if err := s.ingest(ctx, nil, key, string(raw)); err != nil {
 		return report, err
@@ -101,18 +105,13 @@ func (s *dashboardStore) importGCPPage(ctx context.Context, source *cloudTraceSo
 	if err != nil {
 		return report, err
 	}
-	for start := 0; start < len(spans); start += 256 {
-		if err = s.ingest(ctx, spans[start:min(start+256, len(spans))], "", ""); err != nil {
-			return report, err
-		}
-	}
 	updated := report
 	updated.Pages++
 	updated.Observations += len(spans)
 	updated.NextPage = next
 	updated.Complete = next == ""
 	raw, _ = json.Marshal(updated)
-	if err = s.ingest(ctx, nil, key, string(raw)); err != nil {
+	if err = s.ingestPage(ctx, spans, key, string(raw)); err != nil {
 		return report, err
 	}
 	notice := fmt.Sprintf("Google Cloud Trace project %s; %d pages, %d span observations; range %s – %s; complete=%t. Sampling and upstream retention apply", source.project, updated.Pages, updated.Observations, time.UnixMilli(updated.From).UTC().Format(time.RFC3339), time.UnixMilli(updated.To).UTC().Format(time.RFC3339), updated.Complete)

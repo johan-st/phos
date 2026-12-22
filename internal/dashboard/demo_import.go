@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 // DemoImportConfig is used by the explicit import command, never by dashboard
 // search or hover. Original timestamps are retained for historical exploration.
 type DemoImportConfig struct {
+	Storage                ArchiveConfig
 	Database, URL, Service string
 	From, To               time.Time
 }
@@ -29,7 +31,7 @@ type DemoImportReport struct {
 
 func ImportDemo(ctx context.Context, cfg DemoImportConfig) (DemoImportReport, error) {
 	report := DemoImportReport{From: cfg.From.UnixMilli(), To: cfg.To.UnixMilli(), BestEffort: true}
-	if cfg.Database == "" || report.From < 0 || report.To <= report.From || report.To > 9223372036854 {
+	if (cfg.Database == "" && cfg.Storage.Driver != "postgres") || report.From < 0 || report.To <= report.From || report.To > 9223372036854 {
 		return report, errors.New("database and valid absolute from/to range required")
 	}
 	source, err := newJaegerQuerySource(cfg.URL)
@@ -37,14 +39,11 @@ func ImportDemo(ctx context.Context, cfg DemoImportConfig) (DemoImportReport, er
 		return report, err
 	}
 	defer source.Close()
-	store, err := openDashboardStore(cfg.Database)
+	store, err := cfg.Storage.open(ctx, cfg.Database, true)
 	if err != nil {
 		return report, err
 	}
 	defer store.Close()
-	if err = store.bindOrigin(ctx, "demo:"+originID(source.base.String()), "Demo dataset imported from Jaeger; upstream coverage is best-effort"); err != nil {
-		return report, err
-	}
 	key := fmt.Sprintf("demo:%s:%d:%d", originID(source.base.String()+"\n"+cfg.Service), report.From, report.To)
 	return store.importDemo(ctx, source, cfg, key)
 }
@@ -52,6 +51,9 @@ func ImportDemo(ctx context.Context, cfg DemoImportConfig) (DemoImportReport, er
 // Both one-shot and live imports share adaptive splitting and transactional replay.
 func (store *dashboardStore) importDemo(ctx context.Context, source *jaegerQuerySource, cfg DemoImportConfig, key string) (DemoImportReport, error) {
 	report := DemoImportReport{From: cfg.From.UnixMilli(), To: cfg.To.UnixMilli(), BestEffort: true}
+	if err := store.bindOrigin(ctx, "demo:"+originID(source.base.String()), "Jaeger import in progress"); err != nil {
+		return report, err
+	}
 	saved, err := store.checkpoint(ctx, key)
 	if err != nil {
 		return report, err
@@ -100,7 +102,7 @@ func (store *dashboardStore) importDemo(ctx context.Context, source *jaegerQuery
 		if err != nil && !errors.Is(err, errSourceLimit) {
 			return report, err
 		}
-		saturated := errors.Is(err, errSourceLimit) || len(feedGroups(spans)) >= 200
+		saturated := errors.Is(err, errSourceLimit) || len(projection.Groups(spans)) >= 200
 		remaining := append([][2]int64{}, report.Pending[1:]...)
 		if saturated && window[1]-window[0] > 1 {
 			mid := window[0] + (window[1]-window[0])/2
@@ -120,15 +122,10 @@ func (store *dashboardStore) importDemo(ctx context.Context, source *jaegerQuery
 		}
 		// Bound each storage transaction. Only advance the window checkpoint after
 		// every batch committed; interruption replays earlier batches without duplicates.
-		for start := 0; start < len(spans); start += 256 {
-			if err = store.ingest(ctx, spans[start:min(start+256, len(spans))], "", ""); err != nil {
-				return report, err
-			}
-		}
 		report.Observations += len(spans)
 		report.Pending = remaining
 		raw, _ := json.Marshal(report)
-		if err = store.ingest(ctx, nil, key, string(raw)); err != nil {
+		if err = store.ingestPage(ctx, spans, key, string(raw)); err != nil {
 			return report, err
 		}
 	}

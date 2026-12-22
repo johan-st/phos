@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 	"github.com/johan-st/phos/internal/tracejsonl"
 )
 
@@ -193,7 +194,7 @@ func TestJaegerV3NormalizationAndLimits(t *testing.T) {
 		t.Fatalf("normalization: %+v", root)
 	}
 	attrs := map[string]string{}
-	flattenAttrs(root.Attrs, "", attrs)
+	projection.FlattenAttrs(root.Attrs, "", attrs)
 	if attrs["big"] != "9223372036854775807" {
 		t.Fatal("integer precision lost")
 	}

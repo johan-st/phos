@@ -78,10 +78,13 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 		}
 		return fallback
 	}
+	archive := dashboard.ArchiveFlags(fs, getenv)
+	nats := fs.Bool("nats", false, "follow a JetStream archive (PHOS_NATS_URL, PHOS_NATS_CREDS)")
 	addr := fs.String("addr", defaultValue("PHOS_ADDR", "127.0.0.1:9094"), "HTTP listen address (PHOS_ADDR)")
 	db := fs.String("db", defaultValue("PHOS_STORE_DB", ".phos/dashboard.db"), "persistent dashboard SQLite archive (PHOS_STORE_DB)")
 	traceDB := fs.String("trace-db", getenv("PHOS_TRACE_DB"), "follow a native spans_v2 SQLite database read-only (PHOS_TRACE_DB)")
-	jaeger := fs.String("jaeger-url", getenv("PHOS_JAEGER_URL"), "continuously import a Jaeger API into the archive (PHOS_JAEGER_URL)")
+	jaeger := fs.String("jaeger-url", "", "continuously import a Jaeger API into the archive (PHOS_JAEGER_URL)")
+	*jaeger = getenv("PHOS_JAEGER_URL")
 	project := fs.String("gcp-project", getenv("PHOS_GCP_PROJECT"), "continuously import a Google Cloud Trace project using ADC (PHOS_GCP_PROJECT)")
 	filter := fs.String("gcp-filter", getenv("PHOS_GCP_FILTER"), "optional Cloud Trace filter (PHOS_GCP_FILTER)")
 	if err := fs.Parse(args); err != nil {
@@ -90,9 +93,12 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	if fs.NArg() != 0 {
 		return "", dashboard.Config{}, fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
-	if *addr == "" || *db == "" {
+	if err := archive.Validate(); err != nil {
+		return "", dashboard.Config{}, err
+	}
+	if *addr == "" || (archive.Driver == "sqlite" && *db == "") {
 		return "", dashboard.Config{}, errors.New("--addr and --db must not be empty")
 	}
-	cfg := dashboard.Config{StoreDB: *db, TraceDB: *traceDB, DemoJaegerURL: *jaeger, GCPProject: *project, GCPFilter: *filter}
+	cfg := dashboard.Config{Storage: *archive, NATS: *nats, NATSURL: getenv("PHOS_NATS_URL"), NATSCreds: getenv("PHOS_NATS_CREDS"), StoreDB: *db, TraceDB: *traceDB, DemoJaegerURL: *jaeger, GCPProject: *project, GCPFilter: *filter}
 	return *addr, cfg, nil
 }

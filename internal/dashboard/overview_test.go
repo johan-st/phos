@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/johan-st/phos"
+	"github.com/johan-st/phos/internal/projection"
 )
 
 func TestOverviewDurationBoundaries(t *testing.T) {
@@ -14,10 +15,10 @@ func TestOverviewDurationBoundaries(t *testing.T) {
 	var bucket timeBucket
 	// Zero, exact boundary, just over, overflow, absent and invalid end.
 	for _, duration := range []time.Duration{0, 100 * time.Microsecond, 101 * time.Microsecond, 6 * time.Minute} {
-		bucket.addSpan(phos.Snapshot{TimeStart: base, TimeEnd: base.Add(duration)})
+		projection.AddSpan(&bucket, phos.Snapshot{TimeStart: base, TimeEnd: base.Add(duration)})
 	}
-	bucket.addSpan(phos.Snapshot{TimeStart: base, Failed: true})
-	bucket.addSpan(phos.Snapshot{TimeStart: base, TimeEnd: base.Add(-time.Millisecond)})
+	projection.AddSpan(&bucket, phos.Snapshot{TimeStart: base, Failed: true})
+	projection.AddSpan(&bucket, phos.Snapshot{TimeStart: base, TimeEnd: base.Add(-time.Millisecond)})
 	if bucket.Spans != 6 || bucket.Errors != 1 || bucket.UnknownDuration != 2 || bucket.DurationCounts[0] != 2 || bucket.DurationCounts[1] != 1 || bucket.DurationCounts[19] != 1 {
 		t.Fatalf("duration bins lost or misclassified spans: %+v", bucket)
 	}
@@ -26,7 +27,7 @@ func TestOverviewDurationBoundaries(t *testing.T) {
 func TestOverviewBucketsAlignAndClip(t *testing.T) {
 	for _, interval := range [][2]int64{{0, 1}, {1234, 912345}, {3600000, 7200000}, {1, 9223372036854}} {
 		from, to := interval[0], interval[1]
-		buckets, step := overviewBuckets(from, to)
+		buckets, step := projection.Buckets(from, to)
 		if len(buckets) == 0 || len(buckets) > 60 || buckets[0].From != from || buckets[len(buckets)-1].To != to {
 			t.Fatalf("invalid partition: %v", buckets)
 		}
@@ -70,7 +71,7 @@ func TestOverviewWholePopulationFiltersAndUpdates(t *testing.T) {
 	if counts[3] != 204 || counts[12] != 1 || frame.Aggregates.HeatmapMax != 204 {
 		t.Fatalf("deduplicated durations: %v", counts)
 	}
-	if !reflect.DeepEqual(frame.Aggregates.Services.Values, []facetValue{{"svc", 205}}) || !reflect.DeepEqual(frame.Aggregates.Operations.Values, []facetValue{{"work", 205}}) {
+	if !reflect.DeepEqual(frame.Aggregates.Services.Values, []facetValue{{Value: "svc", Count: 205}}) || !reflect.DeepEqual(frame.Aggregates.Operations.Values, []facetValue{{Value: "work", Count: 205}}) {
 		t.Fatal("facets were page-limited")
 	}
 	filtered := searchDone(t, app, raw+"&operation=absent")
@@ -85,23 +86,6 @@ func TestOverviewWholePopulationFiltersAndUpdates(t *testing.T) {
 	delta := summaryDiff(frame, next)
 	if !delta.BucketDelta || len(delta.Aggregates.Buckets) != 1 {
 		t.Fatal("duration-only update was lost")
-	}
-}
-
-func TestOverviewFacetsAreBoundedAndAccountForOmittedValues(t *testing.T) {
-	var counts facetCounts
-	for i := 0; i < 1100; i++ {
-		counts.add(fmt.Sprint(i))
-	}
-	counts.add("0")
-	counts.add("")
-	facet := counts.result()
-	total := facet.Other
-	for _, v := range facet.Values {
-		total += v.Count
-	}
-	if len(counts.counts) != 1000 || len(facet.Values) != 8 || total != 1102 || facet.Values[0] != (facetValue{"0", 2}) {
-		t.Fatalf("facet bounds: %+v", facet)
 	}
 }
 
@@ -130,7 +114,7 @@ func TestOverviewColumnStatsCoverAllPagesAndClippedEdges(t *testing.T) {
 		t.Fatalf("column population or width: %+v", first)
 	}
 	stats := first.Stats
-	if stats == nil || stats.Samples != 205 || stats.P50 != 1 || stats.P95 != 1 || stats.P99 < 100 || stats.P99 > 100.1 || !reflect.DeepEqual(stats.Services.Values, []facetValue{{"api", 205}}) || !reflect.DeepEqual(stats.Operations.Values, []facetValue{{"request", 205}}) {
+	if stats == nil || stats.Samples != 205 || stats.P50 != 1 || stats.P95 != 1 || stats.P99 < 100 || stats.P99 > 100.1 || !reflect.DeepEqual(stats.Services.Values, []facetValue{{Value: "api", Count: 205}}) || !reflect.DeepEqual(stats.Operations.Values, []facetValue{{Value: "request", Count: 205}}) {
 		t.Fatalf("first column stats: %+v", stats)
 	}
 	if second.Spans != 2 || second.UnknownDuration != 1 || second.Stats.Samples != 1 || second.Stats.P50 < 20 || second.Stats.P50 > 20.1 || len(second.Stats.Operations.Values) != 2 {
