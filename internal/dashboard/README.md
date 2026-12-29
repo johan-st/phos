@@ -25,6 +25,7 @@ locally or behind an authenticated proxy if binding to a shared interface.
 | --- | --- | --- |
 | `--addr` | `PHOS_ADDR` | `127.0.0.1:9094` |
 | `--db` | `PHOS_STORE_DB` | `.phos/dashboard.db` |
+| `--receive` | `PHOS_RECEIVE` | `false` |
 | `--trace-db` | `PHOS_TRACE_DB` | unset |
 | `--jaeger-url` | `PHOS_JAEGER_URL` | unset |
 | `--gcp-project` | `PHOS_GCP_PROJECT` | unset |
@@ -43,6 +44,31 @@ trace list/read access. `GOOGLE_CLOUD_QUOTA_PROJECT` can override the ADC quota
 project. GCP polls recent windows and catches up after downtime independently
 of browser connections. Credentials and live upstream access are deployment
 inputs, rather than requirements for offline use.
+
+### HTTP ingestion
+
+`--receive` enables two POST routes on the dashboard listener. Both write to
+one HTTP archive. This mode requires exclusive write access and cannot run
+alongside `--nats`, Jaeger, GCP or a native database input. PostgreSQL readers
+can query the same archive while the receiver writes.
+
+- `/v1/traces` accepts OTLP trace export requests in `application/x-protobuf`
+  or `application/json`. Full success returns an empty OTLP response in the same
+  encoding. When a trace reaches its storage limit, the receiver commits the
+  remaining spans and returns HTTP 200 with the OTLP partial success count.
+  Archive health retains the number of rejected submissions across restarts.
+  The default listener is `127.0.0.1:9094`. Use `--addr 127.0.0.1:4318`
+  to use the standard OTLP/HTTP port for both the receiver and dashboard.
+- `/v1/phos/spans` accepts `application/x-ndjson` with one complete schema-2
+  snapshot per line. A trace limit rolls the request back and returns HTTP
+  413 with the rejected IDs. The Go exporter in `phoshttp` retries the remaining
+  spans and reports losses through `Stats`, `Flush` and `Shutdown`.
+
+Both routes accept gzip. Requests are limited to 4 MiB before and after
+decompression and 25,000 spans. Malformed batches fail as a unit. HTTP 200
+acknowledges committed data, 413 indicates a size limit, and 429 indicates
+all four request slots are busy. Resending identical spans leaves counts
+unchanged. A new version of a span replaces the previous version in new queries.
 
 ## Historical import
 

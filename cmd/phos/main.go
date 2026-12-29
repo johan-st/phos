@@ -44,7 +44,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	server := &http.Server{Handler: app, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{Handler: app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	_, _ = fmt.Fprintf(stdout, "Phos dashboard: http://%s/dashboard\n", listener.Addr())
@@ -80,6 +80,12 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	}
 	archive := dashboard.ArchiveFlags(fs, getenv)
 	nats := fs.Bool("nats", false, "follow a JetStream archive (PHOS_NATS_URL, PHOS_NATS_CREDS)")
+	receive := fs.Bool("receive", false, "accept OTLP/HTTP and native Phos spans on the dashboard listener (PHOS_RECEIVE)")
+	if value := getenv("PHOS_RECEIVE"); value != "" {
+		if err := fs.Set("receive", value); err != nil {
+			return "", dashboard.Config{}, fmt.Errorf("invalid PHOS_RECEIVE: %w", err)
+		}
+	}
 	addr := fs.String("addr", defaultValue("PHOS_ADDR", "127.0.0.1:9094"), "HTTP listen address (PHOS_ADDR)")
 	db := fs.String("db", defaultValue("PHOS_STORE_DB", ".phos/dashboard.db"), "persistent dashboard SQLite archive (PHOS_STORE_DB)")
 	traceDB := fs.String("trace-db", getenv("PHOS_TRACE_DB"), "follow a native spans_v2 SQLite database read-only (PHOS_TRACE_DB)")
@@ -99,6 +105,10 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (s
 	if *addr == "" || (archive.Driver == "sqlite" && *db == "") {
 		return "", dashboard.Config{}, errors.New("--addr and --db must not be empty")
 	}
-	cfg := dashboard.Config{Storage: *archive, NATS: *nats, NATSURL: getenv("PHOS_NATS_URL"), NATSCreds: getenv("PHOS_NATS_CREDS"), StoreDB: *db, TraceDB: *traceDB, DemoJaegerURL: *jaeger, GCPProject: *project, GCPFilter: *filter}
+	cfg := dashboard.Config{
+		Storage: *archive, StoreDB: *db, Receive: *receive,
+		NATS: *nats, NATSURL: getenv("PHOS_NATS_URL"), NATSCreds: getenv("PHOS_NATS_CREDS"),
+		TraceDB: *traceDB, DemoJaegerURL: *jaeger, GCPProject: *project, GCPFilter: *filter,
+	}
 	return *addr, cfg, nil
 }

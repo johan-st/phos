@@ -37,6 +37,45 @@ func TestHelpDoesNotStartService(t *testing.T) {
 	}
 }
 
+func TestReceiveConfig(t *testing.T) {
+	pgEnv := func(key string) string {
+		return map[string]string{"PHOS_STORE": "postgres", "PHOS_POSTGRES_DSN": "postgres://localhost/phos", "PHOS_RECEIVE": "true"}[key]
+	}
+	_, pg, err := parseConfig([]string{"serve", "--db="}, pgEnv, io.Discard)
+	if err != nil || !pg.Receive || pg.Storage.Driver != "postgres" || pg.StoreDB != "" {
+		t.Fatalf("PostgreSQL receiver: %v", err)
+	}
+	_, _, err = parseConfig(nil, func(key string) string {
+		if key == "PHOS_RECEIVE" {
+			return "invalid"
+		}
+		return ""
+	}, io.Discard)
+	if err == nil {
+		t.Fatal("invalid PHOS_RECEIVE accepted")
+	}
+	for _, tc := range []struct {
+		env     string
+		args    []string
+		receive bool
+	}{
+		{"", nil, false},
+		{"", []string{"serve", "--receive"}, true},
+		{"true", nil, true},
+		{"true", []string{"--receive=false"}, false},
+	} {
+		_, cfg, err := parseConfig(tc.args, func(key string) string {
+			if key == "PHOS_RECEIVE" {
+				return tc.env
+			}
+			return ""
+		}, io.Discard)
+		if err != nil || cfg.Receive != tc.receive {
+			t.Fatalf("env=%q args=%v: receive=%v err=%v", tc.env, tc.args, cfg.Receive, err)
+		}
+	}
+}
+
 type startedOutput struct{ line chan string }
 
 func (w startedOutput) Write(data []byte) (int, error) {

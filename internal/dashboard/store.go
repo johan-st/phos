@@ -106,10 +106,22 @@ func (s *dashboardStore) refreshProgress(ctx context.Context, initial bool) erro
 		return err
 	}
 	var native nativeCheckpoint
+	var httpDropped uint64
 	if strings.HasPrefix(origin, "native:") {
 		native, err = s.nativeProgress(ctx)
 		if err != nil {
 			return err
+		}
+	} else if origin == "http" {
+		value, err := s.checkpoint(ctx, httpDroppedKey)
+		if err != nil {
+			return err
+		}
+		if value != "" {
+			httpDropped, err = strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	s.mu.Lock()
@@ -118,7 +130,10 @@ func (s *dashboardStore) refreshProgress(ctx context.Context, initial bool) erro
 		s.health.Notice = notice
 	}
 	s.health.LastSuccess = max(s.health.LastSuccess, updated)
-	if native.Seq > 0 {
+	if httpDropped > 0 {
+		s.health.DroppedSpans = max(s.health.DroppedSpans, httpDropped)
+		s.health.Incomplete = true
+	} else if native.Seq > 0 {
 		s.health.setNativeProgress(native)
 	} else if progress.Checkpoint > 0 {
 		s.health.Checkpoint = progress.Checkpoint
@@ -264,6 +279,10 @@ func (s *dashboardStore) ingest(ctx context.Context, spans []phos.Snapshot, key,
 		b.Checkpoint = &storage.Checkpoint{Name: key, Value: value}
 	}
 	r, err := s.backend.Ingest(ctx, b)
+	if source == "http" && errors.Is(err, storage.ErrLimit) {
+		// The receiver handles trace limits as a per-request outcome.
+		return err
+	}
 	s.backendStatus(err)
 	if err == nil && key != "native" {
 		s.mu.Lock()

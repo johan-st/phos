@@ -445,6 +445,7 @@ type detailCursor struct {
 	Watermark int64
 	Offset    int
 	Revision  string
+	Truncated bool `json:",omitempty"`
 }
 
 func (a *App) handleTrace(req requestMessage) responseMessage {
@@ -461,6 +462,7 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 	}
 	offset := 0
 	previous := ""
+	truncated := false
 	if raw := v.Get("cursor"); raw != "" {
 		b, e := base64.RawURLEncoding.DecodeString(raw)
 		var c detailCursor
@@ -473,6 +475,7 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 		w.MaxSeq = c.Watermark
 		offset = c.Offset
 		previous = c.Revision
+		truncated = c.Truncated
 	}
 	spans, err := a.search.source.Trace(ctx, id, w)
 	reason := ""
@@ -516,10 +519,8 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 	next := offset
 	for next < len(wire) {
 		b, _ := json.Marshal(wire[next])
-		if len(b) > feedCompressedBytes {
-			chunk.Reason = "A span exceeds the message budget"
-			break
-		}
+		// The first span can occupy a page by itself. The compression
+		// threshold is not a hard limit on the uncompressed span.
 		if used+len(b) > feedCompressedBytes && next > offset {
 			break
 		}
@@ -527,10 +528,30 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 		chunk.Spans = append(chunk.Spans, wire[next])
 		next++
 	}
-	if next < len(wire) && next > offset {
-		b, _ := json.Marshal(detailCursor{id, w.Epoch, w.MaxSeq, next, revision})
-		chunk.Cursor = base64.RawURLEncoding.EncodeToString(b)
+	respond := func() responseMessage {
+		if truncated {
+			chunk.Reason = "Some span details exceed the dashboard message limit. Full data remains in the archive."
+		}
+		if next < len(wire) {
+			b, _ := json.Marshal(detailCursor{Trace: id, Epoch: w.Epoch, Watermark: w.MaxSeq, Offset: next, Revision: revision, Truncated: truncated})
+			chunk.Cursor = base64.RawURLEncoding.EncodeToString(b)
+		}
+		chunk.Complete = next == len(wire) && chunk.Reason == ""
+		return queryResponse(req.ID, chunk)
 	}
-	chunk.Complete = next == len(wire) && chunk.Reason == ""
-	return queryResponse(req.ID, chunk)
+	result := respond()
+	if result.Status != 413 || len(chunk.Spans) != 1 {
+		return result
+	}
+	// Even compressed, a large attachment can exceed the wire budget.
+	// Keep the span in the timeline and carry the warning to the last page.
+	truncated = true
+	p := &chunk.Spans[0]
+	p.Attrs, p.Events, p.Errors, p.Links = []wireAttr{}, []wireEvent{}, []wireError{}, []wireLink{}
+	for _, field := range []*string{&p.Name, &chunk.Summary.Name, &chunk.Summary.Operation, &chunk.Summary.Service, &chunk.Summary.RootStatus} {
+		if len(*field) > 4096 {
+			*field = "[oversized value]"
+		}
+	}
+	return respond()
 }

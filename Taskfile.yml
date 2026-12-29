@@ -28,6 +28,15 @@ tasks:
     cmds:
       - >-
         go run ./cmd/phos serve --db {{.DB | shellQuote}}
+        --receive=false --trace-db= --jaeger-url= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
+
+  serve:receive:
+    desc: Receive OTLP/HTTP and native Phos spans (DB defaults to .phos/receive.db).
+    vars:
+      DB: '{{.DB | default ".phos/receive.db"}}'
+    cmds:
+      - >-
+        go run ./cmd/phos serve --db {{.DB | shellQuote}} --receive
         --trace-db= --jaeger-url= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
 
   serve:native:
@@ -39,7 +48,7 @@ tasks:
     cmds:
       - >-
         go run ./cmd/phos serve --db {{.DB | shellQuote}} --trace-db {{.TRACE_DB | shellQuote}}
-        --jaeger-url= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
+        --receive=false --jaeger-url= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
 
   serve:gcp:
     desc: Follow Google Cloud Trace using ADC and .env defaults (GCP_PROJECT or PHOS_GCP_PROJECT required).
@@ -53,7 +62,7 @@ tasks:
     cmds:
       - >-
         go run ./cmd/phos serve --db {{.DB | shellQuote}} --gcp-project {{.GCP_PROJECT | shellQuote}}
-        --gcp-filter {{.GCP_FILTER | shellQuote}} --trace-db= --jaeger-url= {{.CLI_ARGS}}
+        --gcp-filter {{.GCP_FILTER | shellQuote}} --receive=false --trace-db= --jaeger-url= {{.CLI_ARGS}}
 
   serve:jaeger:
     desc: Follow a Jaeger API (JAEGER_URL defaults to localhost:16686; DB defaults to .phos/jaeger.db).
@@ -63,7 +72,7 @@ tasks:
     cmds:
       - >-
         go run ./cmd/phos serve --db {{.DB | shellQuote}} --jaeger-url {{.JAEGER_URL | shellQuote}}
-        --trace-db= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
+        --receive=false --trace-db= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
 
   serve:demo:
     desc: Follow the public Jaeger demo (DB defaults to .phos/demo.db).
@@ -72,7 +81,7 @@ tasks:
     cmds:
       - >-
         go run ./cmd/phos serve --db {{.DB | shellQuote}} --jaeger-url https://jaeger.demo.jaegertracing.io
-        --trace-db= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
+        --receive=false --trace-db= --gcp-project= --gcp-filter= {{.CLI_ARGS}}
 
   import:gcp:
     desc: Import a fixed RFC3339 range from GCP using .env defaults (project, FROM, TO required).
