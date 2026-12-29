@@ -172,10 +172,15 @@ func (e *Exporter) write(parent context.Context, spans []phos.Snapshot) (int, er
 			errors.Is(err, storage.ErrInvalidBatch) || errors.Is(err, context.Canceled) {
 			return written, errors.Join(rejected, err)
 		}
+		delay := 50 * time.Millisecond << attempt
+		var retryAfter interface{ RetryAfter() time.Duration }
+		if errors.As(err, &retryAfter) {
+			delay = max(delay, retryAfter.RetryAfter())
+		}
 		select {
 		case <-ctx.Done():
 			return written, errors.Join(rejected, ctx.Err())
-		case <-time.After(50 * time.Millisecond << attempt):
+		case <-time.After(delay):
 			attempt++
 		}
 	}

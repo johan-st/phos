@@ -48,12 +48,19 @@ func searchDone(t *testing.T, app *App, raw string) searchFrame {
 		t.Fatal(e)
 	}
 	deadline := time.Now().Add(8 * time.Second)
+	if _, ok := app.search.source.(archiveSource); ok {
+		// Archive jobs can spend a minute materializing results. Let the
+		// query report its own deadline, including under race instrumentation.
+		deadline = time.Now().Add(time.Minute + 3*time.Second)
+	}
 	for time.Now().Before(deadline) {
-		f := app.search.frame(j, offset)
-		if !f.Coverage.Running {
-			return f
+		j.mu.Lock()
+		running := j.coverage.Running
+		j.mu.Unlock()
+		if !running {
+			return app.search.frame(j, offset)
 		}
-		time.Sleep(time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("query did not finish")
 	return searchFrame{}

@@ -8,7 +8,9 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/nats-io/nats.go v1.49.0
+	go.opentelemetry.io/proto/slim/otlp v1.11.0
 	golang.org/x/oauth2 v0.33.0
+	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.48.2
 )
 

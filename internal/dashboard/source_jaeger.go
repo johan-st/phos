@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/johan-st/phos"
 	"github.com/johan-st/phos/internal/projection"
+	trace "go.opentelemetry.io/proto/slim/otlp/trace/v1"
 )
 
 type jaegerQuerySource struct {
@@ -303,34 +304,20 @@ func (s *jaegerQuerySource) read(ctx context.Context, path string, params url.Va
 							return errSourceLimit
 						}
 						attrs := append(otelAttrs(r.Resource.Attrs), otelAttrs(p.Attrs)...)
-						status := strings.Trim(string(p.Status.Code), "\"")
-						failed := status == "2" || status == "STATUS_CODE_ERROR"
-						for _, a := range attrs {
-							if a.Key == "error" && a.Value.Kind() == slog.KindBool && a.Value.Bool() {
-								failed = true
-							}
+						span := phos.Snapshot{ID: otelID(p.ID), TraceID: otelID(p.TraceID), ParentID: otelID(p.Parent), Name: p.Name, TimeStart: otelTime(p.Start), TimeEnd: otelTime(p.End), Kind: otelKind(p.Kind), Attrs: attrs}
+						var status trace.Status_StatusCode
+						switch strings.Trim(string(p.Status.Code), "\"") {
+						case "1", "STATUS_CODE_OK":
+							status = trace.Status_STATUS_CODE_OK
+						case "2", "STATUS_CODE_ERROR":
+							status = trace.Status_STATUS_CODE_ERROR
 						}
-						span := phos.Snapshot{ID: otelID(p.ID), TraceID: otelID(p.TraceID), ParentID: otelID(p.Parent), Name: p.Name, TimeStart: otelTime(p.Start), TimeEnd: otelTime(p.End), Kind: otelKind(p.Kind), Failed: failed, Attrs: attrs}
-						if status != "" && status != "0" && status != "STATUS_CODE_UNSET" {
-							label := "OK"
-							if failed {
-								label = "ERROR"
-							}
-							span.Attrs = append(span.Attrs, slog.String("otel.status_code", label))
-						}
-						svc, _ := projection.SpanNames(span)
-						if svc != "" {
-							span.Name = svc + ":" + p.Name
-						}
-						span.Attrs = append(span.Attrs, slog.String("operation", p.Name))
+						normalizeOTelSpan(&span, status, p.Status.Message)
 						for _, e := range p.Events {
 							span.Events = append(span.Events, phos.SnapshotEvent{Name: e.Name, Time: otelTime(e.Time), Attrs: otelAttrs(e.Attrs)})
 						}
 						for _, l := range p.Links {
 							span.Links = append(span.Links, phos.SnapshotLink{TraceID: otelID(l.Trace), SpanID: otelID(l.Span), Attrs: otelAttrs(l.Attrs)})
-						}
-						if p.Status.Message != "" && failed {
-							span.Errors = append(span.Errors, phos.SnapshotError{Err: errors.New(p.Status.Message)})
 						}
 						out = append(out, span)
 					}

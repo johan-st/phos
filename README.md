@@ -36,6 +36,44 @@ or NATS connection. Ctrl-C/SIGTERM closes streams and drains HTTP requests.
 See [dashboard documentation](internal/dashboard/README.md) for configuration,
 historical imports, API contracts and frontend development.
 
+### Receive traces over HTTP
+
+Run `go run ./cmd/phos serve --receive --db .phos/receive.db` to accept
+OpenTelemetry and Phos spans in the same SQLite archive. For PostgreSQL,
+set `PHOS_POSTGRES_DSN` and run `go run ./cmd/phos serve --receive --store postgres`.
+Use a separate archive for each input mode. The receiver shares the dashboard
+listener and has no authentication. Keep the default loopback address for local use.
+
+For applications using an OpenTelemetry SDK, set these environment variables.
+
+```dotenv
+OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:9094/v1/traces
+```
+
+For Go applications using Phos, import `github.com/johan-st/phos/phoshttp`
+alongside `github.com/johan-st/phos`. Create one exporter per process.
+
+```go
+exp, err := phoshttp.NewExporter("http://127.0.0.1:9094")
+if err != nil {
+    return err
+}
+restore := phos.SetExporter(exp)
+defer restore()
+
+_, span := phos.NewSpan(ctx, "checkout:submit", phos.WithKind(phos.Server))
+span.End()
+return exp.Shutdown(ctx)
+```
+
+The exporter uses `exporter/batch` with bounded retries. Use `Flush(ctx)` to
+wait for prior writes and `Stats()` to inspect cumulative delivery counts.
+A full queue drops new spans. Flush and shutdown report cumulative losses.
+Use `DrainAndShutdown(ctx)` at process exit if spans may still be open.
+For custom queue sizes and timeouts, pass a `phoshttp.NewSink` result to
+`batch.NewWithConfig`.
+
 ### Task commands
 
 Run `task --list` to list commands. Each input mode uses its own default archive;
@@ -45,6 +83,7 @@ live-input environment settings. Extra CLI flags go after `--`.
 ```sh
 task serve                                              # Use CLI/environment defaults.
 task serve:archive DB=/path/to/dashboard.db               # Offline archive.
+task serve:receive                                       # HTTP receiver and dashboard.
 task serve:native TRACE_DB=/path/to/traces.db             # Native spans_v2 input.
 task serve:gcp GCP_PROJECT=your-project                  # GCP input using ADC.
 task serve:jaeger JAEGER_URL=http://127.0.0.1:16686         # Jaeger input (URL optional).
@@ -57,7 +96,7 @@ task import:jaeger FROM=2026-10-08T10:00:00Z TO=2026-10-08T11:00:00Z -- --servic
 task import:demo FROM=2026-10-08T10:00:00Z TO=2026-10-08T11:00:00Z
 ```
 
-Default archives: `.phos/dashboard.db` (archive), `.phos/native.db` (native),
+Default archives: `.phos/dashboard.db` (archive), `.phos/receive.db` (HTTP), `.phos/native.db` (native),
 `.phos/gcp.db` (GCP), `.phos/jaeger.db` (Jaeger), and `.phos/demo.db` (demo).
 Matching import and serve tasks share the same default archive.
 

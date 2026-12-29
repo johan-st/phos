@@ -24,6 +24,7 @@ const (
 
 type Config struct {
 	Storage            ArchiveConfig
+	Receive            bool
 	NATS               bool
 	NATSURL, NATSCreds string
 	Logger             *slog.Logger
@@ -48,6 +49,7 @@ type App struct {
 	stopping      bool
 	sourceID      string
 	search        *searchService
+	receiver      *traceReceiver
 }
 
 type dashboardStream struct {
@@ -57,8 +59,8 @@ type dashboardStream struct {
 
 func New(cfg Config) (*App, error) {
 	hasStore := cfg.StoreDB != "" || cfg.Storage.Driver == "postgres"
-	if cfg.NATS && (!hasStore || cfg.GCPProject != "" || cfg.TraceDB != "" || cfg.JaegerURL != "" || cfg.DemoJaegerURL != "") {
-		return nil, errors.New("NATS ingestion requires an archive and no other live input")
+	if (cfg.Receive || cfg.NATS) && (!hasStore || (cfg.Receive && cfg.NATS) || cfg.GCPProject != "" || cfg.TraceDB != "" || cfg.JaegerURL != "" || cfg.DemoJaegerURL != "") {
+		return nil, errors.New("HTTP or NATS ingestion requires an archive and no other live input")
 	}
 	if cfg.Storage.Archive == "" {
 		cfg.Storage.Archive = "default"
@@ -78,11 +80,16 @@ func New(cfg Config) (*App, error) {
 		return nil, errors.New("live demo import requires StoreDB and no other live input")
 	}
 	var source querySource
+	var receiver *traceReceiver
 	var err error
 	if hasStore {
 		var store *dashboardStore
-		writing := cfg.NATS || cfg.TraceDB != "" || cfg.DemoJaegerURL != "" || cfg.GCPProject != ""
+		writing := cfg.Receive || cfg.NATS || cfg.TraceDB != "" || cfg.DemoJaegerURL != "" || cfg.GCPProject != ""
 		store, err = cfg.Storage.open(context.Background(), cfg.StoreDB, writing)
+		if err == nil && cfg.Receive {
+			err = store.bindOrigin(context.Background(), "http", "Receiving OTLP/HTTP and native Phos spans")
+			receiver = &traceReceiver{store: store, slots: make(chan struct{}, 4)}
+		}
 		if err == nil && cfg.NATS {
 			err = store.followNATS(cfg)
 		}
@@ -128,6 +135,7 @@ func New(cfg Config) (*App, error) {
 		identity = cfg.JaegerURL
 	}
 	app := &App{
+		receiver:      receiver,
 		logger:        defaultLogger(cfg.Logger),
 		traceExporter: cfg.TraceExporter,
 		streams:       make(map[string]*dashboardStream),

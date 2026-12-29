@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/johan-st/phos/internal/tracejsonl"
 )
 
 // These private envelopes preserve the dashboard query contract while keeping
@@ -52,6 +53,10 @@ type httpSubscription struct {
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if a.receiver != nil && (r.URL.Path == "/v1/traces" || r.URL.Path == tracejsonl.HTTPPath) {
+		a.receiver.ServeHTTP(w, r)
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path == "/" {
 		target := defaultBasePath
 		if r.URL.RawQuery != "" {
