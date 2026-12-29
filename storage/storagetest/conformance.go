@@ -158,6 +158,105 @@ func Run(t *testing.T, open func() (storage.Store, error)) {
 	if cp, e := s.Checkpoint(ctx, "cursor"); e != nil || cp.Sequence != 2 || cp.Value != "second" {
 		t.Fatal("lost checkpoint", cp, e)
 	}
+	t.Run("ResolvedBucketCorrection", func(t *testing.T) { checkResolvedBucketCorrection(t, s) })
+	t.Run("UnknownDuration", func(t *testing.T) { checkUnknownDuration(t, s) })
+}
+
+func checkUnknownDuration(t *testing.T, s storage.Store) {
+	ctx := t.Context()
+	start := time.Unix(1_730_002_000, 0).UTC()
+	p := phos.Snapshot{TraceID: "unfinished", ID: "one", Name: "api:pending", TimeStart: start}
+	rev, err := s.Ingest(ctx, storage.Batch{Source: "test", Spans: []phos.Snapshot{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []storage.Query{{}, {Text: "pending"}, {TraceID: p.TraceID}, {MinDuration: 1}, {MaxDuration: 50}} {
+		q.From, q.To = start.UnixMilli(), start.Add(time.Minute).UnixMilli()
+		want := 1
+		if q.MinDuration != 0 || q.MaxDuration != 0 {
+			want = 0
+		}
+		page, err := s.Search(ctx, q, rev)
+		if err != nil || page.Total != want || len(page.Summaries) != want {
+			t.Errorf("query %+v: want %d traces, got %+v, err=%v", q, want, page, err)
+		} else if want == 1 && (!page.Summaries[0].UnknownDuration || page.Summaries[0].Duration != 0 || page.Summaries[0].End != 0) {
+			t.Errorf("invalid duration for unfinished trace: %+v", page.Summaries[0])
+		}
+		agg, err := projection.Scan(ctx, s, q, rev, projection.Output{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := agg.Buckets[0]
+		if agg.Traces != want || b.UnknownDuration != want || b.Stats.Samples != 0 {
+			t.Errorf("query %+v: traces=%d unknown=%d samples=%d", q, agg.Traces, b.UnknownDuration, b.Stats.Samples)
+		}
+	}
+	// A measured zero duration is eligible for an upper bound.
+	p.TimeEnd = start
+	next, err := s.Ingest(ctx, storage.Batch{Source: "test", Spans: []phos.Snapshot{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.Search(ctx, storage.Query{TraceID: p.TraceID, MaxDuration: 50}, next)
+	if err != nil || page.Total != 1 || len(page.Summaries) != 1 || page.Summaries[0].UnknownDuration {
+		t.Fatal("measured zero duration excluded", page, err)
+	}
+}
+
+type deferredName struct {
+	name  string
+	calls int
+}
+
+func (n *deferredName) LogValue() slog.Value {
+	n.calls++
+	return slog.StringValue(n.name)
+}
+
+func checkResolvedBucketCorrection(t *testing.T, s storage.Store) {
+	ctx := t.Context()
+	start := time.Unix(1_730_001_000, 0).UTC()
+	p := phos.Snapshot{TraceID: "dynamic", ID: "one", Name: "web:GET", TimeStart: start, TimeEnd: start.Add(time.Millisecond), Failed: true}
+	// A second new trace exercises SQLite's in-memory summary path.
+	other := p
+	other.TraceID = "unrelated"
+	service, operation := &deferredName{name: "billing"}, &deferredName{name: "charge"}
+	p.Attrs = []slog.Attr{slog.Any("service.name", service), slog.Any("operation", operation)}
+	first, err := s.Ingest(ctx, storage.Batch{Source: "test", Spans: []phos.Snapshot{p, other}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if service.calls != 1 || operation.calls != 1 {
+		t.Fatalf("expected one resolution per attribute, got %d and %d", service.calls, operation.calls)
+	}
+	p.Attrs = []slog.Attr{slog.String("service.name", "orders"), slog.String("operation", "submit")}
+	second, err := s.Ingest(ctx, storage.Batch{Source: "test", Spans: []phos.Snapshot{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		rev                storage.Revision
+		service, operation string
+		want               int
+	}{
+		{first, "billing", "charge", 1},
+		{second, "billing", "charge", 0},
+		{second, "orders", "submit", 1},
+	} {
+		q := storage.Query{From: start.UnixMilli(), To: start.Add(time.Minute).UnixMilli(), Service: tc.service, Operation: tc.operation}
+		page, err := s.Search(ctx, q, tc.rev)
+		if err != nil || page.Total != tc.want {
+			t.Errorf("%s/%s at revision %d: search got %d, want %d, err=%v", tc.service, tc.operation, tc.rev.MaxSeq, page.Total, tc.want, err)
+		}
+		agg, err := projection.Scan(ctx, s, q, tc.rev, projection.Output{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := agg.Buckets[0]
+		if b.Spans != tc.want || b.Errors != tc.want || b.Stats.Samples != int64(tc.want) {
+			t.Errorf("%s/%s at revision %d: bucket spans=%d errors=%d samples=%d, want %d each", tc.service, tc.operation, tc.rev.MaxSeq, b.Spans, b.Errors, b.Stats.Samples, tc.want)
+		}
+	}
 }
 
 // Benchmark uses the dashboard's historical fixture of 1,000 traces with 100 spans each.

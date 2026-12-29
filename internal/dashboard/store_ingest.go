@@ -12,12 +12,57 @@ import (
 
 	"github.com/johan-st/phos"
 	"github.com/johan-st/phos/internal/tracejsonl"
+	"github.com/johan-st/phos/storage"
 )
 
 type nativeCheckpoint struct {
-	First string
-	Seq   int64
-	Hash  string
+	First        string
+	Seq          int64
+	Hash         string
+	DroppedSpans uint64 `json:"dropped_spans,omitempty"`
+}
+
+func (s *dashboardStore) nativeProgress(ctx context.Context) (nativeCheckpoint, error) {
+	var cp nativeCheckpoint
+	saved, err := s.checkpoint(ctx, "native")
+	if err == nil && saved != "" {
+		err = json.Unmarshal([]byte(saved), &cp)
+	}
+	return cp, err
+}
+
+func (h *sourceHealth) setNativeProgress(cp nativeCheckpoint) {
+	h.Checkpoint = uint64(cp.Seq)
+	h.DroppedSpans = cp.DroppedSpans
+	h.Incomplete = cp.DroppedSpans > 0
+}
+
+// A trace limit rolls back the entire batch. Retry only the accepted IDs,
+// committing the source cursor and skipped count even if none remain.
+func (s *dashboardStore) ingestNative(ctx context.Context, spans []phos.Snapshot, cp nativeCheckpoint) error {
+	for {
+		raw, err := json.Marshal(cp)
+		if err != nil {
+			return err
+		}
+		err = s.ingest(ctx, spans, "native", string(raw))
+		if err == nil {
+			s.mu.Lock()
+			s.health.setNativeProgress(cp)
+			s.mu.Unlock()
+			return nil
+		}
+		var limit *storage.TraceLimitError
+		if !errors.As(err, &limit) {
+			return err
+		}
+		kept := limit.RetrySpans(spans)
+		if len(kept) == len(spans) {
+			return err
+		}
+		cp.DroppedSpans += uint64(len(spans) - len(kept))
+		spans = kept
+	}
 }
 
 func (s *dashboardStore) followNative(path string) error {
@@ -75,15 +120,9 @@ func (s *dashboardStore) syncNative(ctx context.Context, source *sqliteQuerySour
 		return false, err
 	}
 	defer tx.Rollback()
-	saved, err := s.checkpoint(ctx, "native")
+	cp, err := s.nativeProgress(ctx)
 	if err != nil {
 		return false, err
-	}
-	var cp nativeCheckpoint
-	if saved != "" {
-		if err = json.Unmarshal([]byte(saved), &cp); err != nil {
-			return false, err
-		}
 	}
 	var firstSeq int64
 	var firstRaw []byte
@@ -103,11 +142,12 @@ func (s *dashboardStore) syncNative(ctx context.Context, source *sqliteQuerySour
 			return false, err
 		}
 	}
-	reset := saved != "" && (cp.First != first || cp.Seq > stamp.MaxSeq || fmt.Sprintf("%x", sha256.Sum256(lastRaw)) != cp.Hash)
+	reset := cp.First != "" && (cp.First != first || cp.Seq > stamp.MaxSeq || fmt.Sprintf("%x", sha256.Sum256(lastRaw)) != cp.Hash)
 	if reset {
-		cp = nativeCheckpoint{}
+		cp = nativeCheckpoint{DroppedSpans: cp.DroppedSpans}
 	}
 	cp.First = first
+	previous := cp.Seq
 	rows, err := tx.QueryContext(ctx, `SELECT seq,snapshot_json FROM spans_v2 WHERE seq>? AND seq<=? ORDER BY seq LIMIT 256`, cp.Seq, stamp.MaxSeq)
 	if err != nil {
 		return false, err
@@ -120,11 +160,13 @@ func (s *dashboardStore) syncNative(ctx context.Context, source *sqliteQuerySour
 		if err = rows.Scan(&seq, &raw); err != nil {
 			break
 		}
-		if len(raw) > searchMaxTraceBytes {
-			err = errSourceLimit
+		if size+len(raw) > searchMaxTraceBytes && len(spans) > 0 {
 			break
 		}
-		if size+len(raw) > searchMaxTraceBytes && len(spans) > 0 {
+		cp.Seq = seq
+		cp.Hash = fmt.Sprintf("%x", sha256.Sum256(raw))
+		if len(raw) > searchMaxTraceBytes {
+			cp.DroppedSpans++
 			break
 		}
 		var p phos.Snapshot
@@ -134,8 +176,6 @@ func (s *dashboardStore) syncNative(ctx context.Context, source *sqliteQuerySour
 		}
 		spans = append(spans, p)
 		size += len(raw)
-		cp.Seq = seq
-		cp.Hash = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
 	if err == nil {
 		err = rows.Err()
@@ -151,9 +191,8 @@ func (s *dashboardStore) syncNative(ctx context.Context, source *sqliteQuerySour
 	if err = source.validate(ctx, stamp); err != nil {
 		return false, err
 	}
-	if len(spans) > 0 {
-		raw, _ := json.Marshal(cp)
-		if err = s.ingest(ctx, spans, "native", string(raw)); err != nil {
+	if cp.Seq != previous {
+		if err = s.ingestNative(ctx, spans, cp); err != nil {
 			return false, err
 		}
 	}

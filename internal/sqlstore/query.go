@@ -119,6 +119,19 @@ func (s *Store) Visit(ctx context.Context, q storage.Query, r storage.Revision, 
 	}
 }
 
+// Older archives subtracted the start from a missing end timestamp.
+// Normalize those rows on read without rewriting any historical revisions.
+func decodeSummary(raw []byte, t *storage.Summary) error {
+	if err := json.Unmarshal(raw, t); err != nil {
+		return err
+	}
+	if t.Duration < 0 {
+		t.UnknownDuration = true
+		t.Duration = 0
+	}
+	return nil
+}
+
 // Summaries uses the persisted summaries for filters covered by the time index.
 // Keep case folding in Go for identical Unicode matching across drivers.
 func (s *Store) Summaries(ctx context.Context, q storage.Query, r storage.Revision, emit func(storage.Summary) error) error {
@@ -159,7 +172,7 @@ func (s *Store) Summaries(ctx context.Context, q storage.Query, r storage.Revisi
 			continue
 		}
 		var t storage.Summary
-		if err = json.Unmarshal(raw, &t); err != nil {
+		if err = decodeSummary(raw, &t); err != nil {
 			return err
 		}
 		if t.TraceID == last {

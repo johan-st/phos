@@ -23,7 +23,6 @@ var errSourceChanged = storage.ErrSourceChanged
 
 type traceSummary = storage.Summary
 type timeBucket = storage.Bucket
-type bucketStats = storage.BucketStats
 type latencyBucket = storage.LatencyBucket
 type facetValue = storage.FacetValue
 type searchFacet = storage.Facet
@@ -105,6 +104,8 @@ type sourceHealth struct {
 	Checkpoint     uint64 `json:"checkpoint"`
 	CacheAvailable bool   `json:"cache_available"`
 	Incomplete     bool   `json:"incomplete"`
+	RetentionGap   bool   `json:"retention_gap,omitempty"`
+	DroppedSpans   uint64 `json:"dropped_spans,omitempty"`
 	BackendError   string `json:"backend_error,omitempty"`
 	Kind           string `json:"kind"`
 	Notice         string `json:"notice,omitempty"`

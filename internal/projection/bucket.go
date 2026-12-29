@@ -12,9 +12,11 @@ type Key struct {
 	Service, Operation string
 }
 
+func BucketStart(ms int64) int64 { return ms / Width * Width }
+
 func KeyFor(p phos.Snapshot) Key {
 	svc, op := SpanNames(p)
-	return Key{p.TimeStart.UnixMilli() / Width * Width, svc, op}
+	return Key{BucketStart(p.TimeStart.UnixMilli()), svc, op}
 }
 
 // Cell is the persisted, additive one-second projection. Store counts, so

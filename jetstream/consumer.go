@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/johan-st/phos"
 	"github.com/johan-st/phos/internal/tracejsonl"
 	"github.com/johan-st/phos/storage"
 	"github.com/nats-io/nats.go"
@@ -19,6 +20,8 @@ type Health struct {
 	Checkpoint     uint64
 	Lag            uint64
 	Incomplete     bool
+	RetentionGap   bool
+	DroppedSpans   uint64
 	CacheAvailable bool
 	LastSuccess    int64
 	Error          string
@@ -32,7 +35,10 @@ func SavedHealth(ctx context.Context, store storage.Writer, source string) (Heal
 	}
 	archive, _, _ := strings.Cut(token, ":")
 	cp, err := store.Checkpoint(ctx, "nats:"+archive)
-	return Health{Checkpoint: cp.Sequence, Incomplete: cp.Value == "incomplete"}, err
+	if err != nil {
+		return Health{}, err
+	}
+	return checkpointHealth(cp)
 }
 
 type Consumer struct {
@@ -75,8 +81,10 @@ func NewConsumer(ctx context.Context, nc *nats.Conn, archive string, store stora
 	if err != nil {
 		return nil, err
 	}
-	c.health.Checkpoint = cp.Sequence
-	c.health.Incomplete = cp.Value == "incomplete"
+	c.health, err = checkpointHealth(cp)
+	if err != nil {
+		return nil, err
+	}
 	name := "phos_" + archive
 	c.consumer, err = s.Stream.Consumer(ctx, name)
 	create := errors.Is(err, js.ErrConsumerNotFound)
@@ -222,29 +230,39 @@ func (c *Consumer) commit(ctx context.Context, msg js.Msg) error {
 	if err != nil {
 		return err
 	}
+	h, err := checkpointHealth(cp)
+	if err != nil {
+		return err
+	}
 	if seq > cp.Sequence {
 		prev, err := strconv.ParseUint(msg.Headers().Get(previousHeader), 10, 64)
 		if err != nil || prev >= seq {
 			return storage.ErrInvalidBatch
 		}
-		if prev != cp.Sequence {
-			cp.Value = "incomplete"
+		// Zero also means the subject was idle long enough for every
+		// acknowledged message to expire. Only a newer predecessor proves loss.
+		if prev > cp.Sequence {
+			h.RetentionGap = true
 		}
 		cp.Sequence = seq
-		b := storage.Batch{Source: c.source, Checkpoint: &cp}
+		var spans []phos.Snapshot
 		for _, line := range bytes.Split(bytes.TrimSpace(msg.Data()), []byte{'\n'}) {
 			span, err := tracejsonl.Unmarshal(line)
 			if err != nil || span.ID == "" {
 				return storage.ErrInvalidBatch
 			}
-			b.Spans = append(b.Spans, span)
+			spans = append(spans, span)
 		}
-		if _, err = c.store.Ingest(ctx, b); err != nil {
+		if err = c.ingest(ctx, spans, &cp, &h); err != nil {
 			return err
 		}
 	}
+	h.Checkpoint = cp.Sequence
+	h.Incomplete = h.RetentionGap || h.DroppedSpans > 0
+	h.Lag = meta.NumPending
+	h.LastSuccess = time.Now().UnixMilli()
 	c.mu.Lock()
-	c.health = Health{Checkpoint: cp.Sequence, Lag: meta.NumPending, Incomplete: cp.Value == "incomplete", LastSuccess: time.Now().UnixMilli()}
+	c.health = h
 	c.mu.Unlock()
 	return nil
 }

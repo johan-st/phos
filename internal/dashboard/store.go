@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -104,15 +105,26 @@ func (s *dashboardStore) refreshProgress(ctx context.Context, initial bool) erro
 	if err != nil {
 		return err
 	}
+	var native nativeCheckpoint
+	if strings.HasPrefix(origin, "native:") {
+		native, err = s.nativeProgress(ctx)
+		if err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if initial {
 		s.health.Notice = notice
 	}
 	s.health.LastSuccess = max(s.health.LastSuccess, updated)
-	if progress.Checkpoint > 0 {
+	if native.Seq > 0 {
+		s.health.setNativeProgress(native)
+	} else if progress.Checkpoint > 0 {
 		s.health.Checkpoint = progress.Checkpoint
 		s.health.Incomplete = progress.Incomplete
+		s.health.RetentionGap = progress.RetentionGap
+		s.health.DroppedSpans = progress.DroppedSpans
 	}
 	return nil
 }
@@ -135,6 +147,8 @@ func (s *dashboardStore) Health() sourceHealth {
 		h.Lag = status.Lag
 		h.Checkpoint = status.Checkpoint
 		h.Incomplete = status.Incomplete
+		h.RetentionGap = status.RetentionGap
+		h.DroppedSpans = status.DroppedSpans
 		h.CacheAvailable = status.CacheAvailable
 		h.LastSuccess = max(h.LastSuccess, status.LastSuccess)
 		if status.Error != "" {
@@ -142,7 +156,17 @@ func (s *dashboardStore) Health() sourceHealth {
 		}
 	}
 	if h.Incomplete {
-		h.Notice = "JetStream retention gap detected. Archive coverage is incomplete."
+		h.Notice = "Archive coverage is incomplete."
+		if h.RetentionGap {
+			h.Notice += " JetStream retention gap detected."
+		}
+		if h.DroppedSpans > 0 {
+			unit := "spans"
+			if h.DroppedSpans == 1 {
+				unit = "span"
+			}
+			h.Notice += fmt.Sprintf(" Skipped %d %s exceeding trace limits.", h.DroppedSpans, unit)
+		}
 	}
 	return h
 }
@@ -241,7 +265,7 @@ func (s *dashboardStore) ingest(ctx context.Context, spans []phos.Snapshot, key,
 	}
 	r, err := s.backend.Ingest(ctx, b)
 	s.backendStatus(err)
-	if err == nil {
+	if err == nil && key != "native" {
 		s.mu.Lock()
 		s.health.Checkpoint = uint64(r.MaxSeq)
 		s.mu.Unlock()

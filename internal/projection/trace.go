@@ -167,7 +167,11 @@ func Summarize(spans []phos.Snapshot) storage.Summary {
 		return storage.Summary{}
 	}
 	g := Groups(spans)[0]
-	t := storage.Summary{TraceID: g.TraceID, Name: g.Name, Start: Millis(g.StartedAt), End: Millis(g.EndedAt), Duration: float64(g.EndedAt.Sub(g.StartedAt)) / float64(time.Millisecond), Spans: len(g.Spans), RootStatus: "unknown"}
+	t := storage.Summary{TraceID: g.TraceID, Name: g.Name, Start: Millis(g.StartedAt), End: Millis(g.EndedAt), Spans: len(g.Spans), RootStatus: "unknown"}
+	t.UnknownDuration = g.EndedAt.IsZero() || g.EndedAt.Before(g.StartedAt)
+	if !t.UnknownDuration {
+		t.Duration = float64(g.EndedAt.Sub(g.StartedAt)) / float64(time.Millisecond)
+	}
 	ids := map[string]bool{}
 	for _, p := range g.Spans {
 		ids[p.ID] = true
@@ -219,7 +223,12 @@ func Millis(t time.Time) float64 {
 }
 
 func SummaryMatches(t storage.Summary, q storage.Query) bool {
-	return (q.TraceID == "" || t.TraceID == q.TraceID) && t.Duration >= float64(q.MinDuration) && (q.MaxDuration == 0 || t.Duration <= float64(q.MaxDuration)) && (q.Errors != "with" || t.Errors > 0) && (q.Errors != "without" || t.Errors == 0)
+	if q.MinDuration > 0 || q.MaxDuration > 0 {
+		if t.UnknownDuration || t.Duration < float64(q.MinDuration) || (q.MaxDuration > 0 && t.Duration > float64(q.MaxDuration)) {
+			return false
+		}
+	}
+	return (q.TraceID == "" || t.TraceID == q.TraceID) && (q.Errors != "with" || t.Errors > 0) && (q.Errors != "without" || t.Errors == 0)
 }
 
 func BucketCompatible(q storage.Query) bool {

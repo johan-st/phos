@@ -9,7 +9,8 @@ type Page struct {
 }
 
 // Query selects spans in [From, To) in Unix milliseconds. Duration filters
-// apply to the entire trace. Offset and Limit page the sorted summaries.
+// apply to the entire trace and exclude unknown durations when set.
+// Offset and Limit page the sorted summaries.
 // A zero To selects all history from From, or the last Window milliseconds
 // if Window is positive. Pin explicit bounds for repeatable live pagination.
 type Query struct {
@@ -27,18 +28,19 @@ type Revision struct {
 }
 
 type Summary struct {
-	TraceID    string  `json:"trace_id"`
-	Name       string  `json:"name"`
-	Service    string  `json:"service"`
-	Operation  string  `json:"operation"`
-	Start      float64 `json:"start_ms"`
-	End        float64 `json:"end_ms"`
-	Duration   float64 `json:"duration_ms"`
-	Spans      int     `json:"span_count"`
-	Events     int     `json:"event_count"`
-	Errors     int     `json:"error_count"`
-	RootStatus string  `json:"root_status"`
-	Incomplete bool    `json:"incomplete"`
+	TraceID         string  `json:"trace_id"`
+	Name            string  `json:"name"`
+	Service         string  `json:"service"`
+	Operation       string  `json:"operation"`
+	Start           float64 `json:"start_ms"`
+	End             float64 `json:"end_ms"`
+	Duration        float64 `json:"duration_ms"`
+	UnknownDuration bool    `json:"unknown_duration,omitempty"`
+	Spans           int     `json:"span_count"`
+	Events          int     `json:"event_count"`
+	Errors          int     `json:"error_count"`
+	RootStatus      string  `json:"root_status"`
+	Incomplete      bool    `json:"incomplete"`
 }
 
 type Bucket struct {

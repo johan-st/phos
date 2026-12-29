@@ -173,6 +173,51 @@ func TestPartialWrite(t *testing.T) {
 	}
 }
 
+func TestAcknowledgedWriteReportsMetadataFailureWithoutRetry(t *testing.T) {
+	calls := 0
+	failure := errors.New("position update failed")
+	exp := batch.New(sink(func(_ context.Context, spans []phos.Snapshot) error {
+		calls++
+		return &storage.PartialWriteError{Written: len(spans), Err: failure}
+	}))
+	exp.Export(phos.Snapshot{ID: "confirmed"})
+	if err := exp.Flush(t.Context()); !errors.Is(err, failure) {
+		t.Error("flush hid metadata failure", err)
+	}
+	if err := exp.Shutdown(t.Context()); !errors.Is(err, failure) {
+		t.Error("shutdown hid metadata failure", err)
+	}
+	if stats := exp.Stats(); stats.Written != 1 || stats.Failed != 0 || calls != 1 {
+		t.Fatal(stats, calls)
+	}
+}
+
+func TestTraceLimitKeepsUnrelatedSpans(t *testing.T) {
+	var calls int
+	exp := batch.NewWithConfig(sink(func(_ context.Context, spans []phos.Snapshot) error {
+		calls++
+		if calls == 1 {
+			return &storage.TraceLimitError{TraceID: "large", RejectedIDs: []string{"same"}}
+		}
+		if len(spans) != 1 || spans[0].TraceID != "other" {
+			t.Errorf("incorrect retry: %+v", spans)
+		}
+		return nil
+	}), batch.Config{FlushInterval: time.Hour})
+	for _, trace := range []string{"large", "other", "large"} {
+		exp.Export(phos.Snapshot{TraceID: trace, ID: "same"})
+	}
+	if err := exp.Flush(t.Context()); !errors.Is(err, storage.ErrLimit) {
+		t.Error("flush hid skipped spans", err)
+	}
+	if err := exp.Shutdown(t.Context()); !errors.Is(err, storage.ErrLimit) {
+		t.Error("shutdown hid skipped spans", err)
+	}
+	if got := exp.Stats(); got.Accepted != 3 || got.Written != 1 || got.Failed != 2 || calls != 2 {
+		t.Fatal(got, calls)
+	}
+}
+
 func TestDrainAndShutdown(t *testing.T) {
 	// Phos shutdown permanently closes root admission for this process.
 	if os.Getenv("PHOS_TEST_DRAIN_CHILD") != "1" {

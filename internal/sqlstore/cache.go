@@ -34,7 +34,7 @@ func (s *Store) CachedSummary(ctx context.Context, id string, r storage.Revision
 	var summary storage.Summary
 	if c := s.getCache(); c != nil {
 		raw := c.Get(ctx, "trace", id, r)
-		if len(raw) > 0 && json.Unmarshal(raw, &summary) == nil && summary.TraceID == id {
+		if len(raw) > 0 && decodeSummary(raw, &summary) == nil && summary.TraceID == id {
 			return summary, true
 		}
 	}

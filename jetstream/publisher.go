@@ -68,7 +68,10 @@ func open(ctx context.Context, nc *nats.Conn, archive string) (*stream, error) {
 	return &stream{j, st, archive, prefix + archive, limit, info.Created.UTC().Format(time.RFC3339Nano)}, nil
 }
 
-type Publisher struct{ source *stream }
+type Publisher struct {
+	source   *stream
+	position position
+}
 
 var _ storage.Sink = (*Publisher)(nil)
 
@@ -77,7 +80,11 @@ func NewPublisher(ctx context.Context, nc *nats.Conn, archive string) (*Publishe
 	if err != nil {
 		return nil, err
 	}
-	return &Publisher{s}, nil
+	pos, err := openPosition(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	return &Publisher{source: s, position: pos}, nil
 }
 
 // WriteBatch splits at snapshot boundaries. After an acknowledged prefix,
@@ -92,6 +99,13 @@ func (p *Publisher) WriteBatch(ctx context.Context, spans []phos.Snapshot) (err 
 	// Leave space for the NATS protocol headers including the maximum sequence.
 	limit := p.source.max - 256
 	var payload []byte
+	flush := func(end int) error {
+		acked, err := p.publish(ctx, payload)
+		if acked {
+			written = end
+		}
+		return err
+	}
 	for i, span := range spans {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -107,10 +121,9 @@ func (p *Publisher) WriteBatch(ctx context.Context, spans []phos.Snapshot) (err 
 			return fmt.Errorf("%w: snapshot exceeds JetStream payload budget", storage.ErrLimit)
 		}
 		if len(payload)+len(raw)+1 > limit {
-			if err = p.publish(ctx, payload); err != nil {
+			if err = flush(i); err != nil {
 				return err
 			}
-			written = i
 			payload = nil
 		}
 		payload = append(append(payload, raw...), '\n')
@@ -118,36 +131,51 @@ func (p *Publisher) WriteBatch(ctx context.Context, spans []phos.Snapshot) (err 
 	if len(payload) == 0 {
 		return nil
 	}
-	return p.publish(ctx, payload)
+	return flush(len(spans))
 }
 
-// The stream sequence is global. Carry the preceding sequence for this subject
-// so unrelated archives never create false gaps. Optimistic concurrency makes
-// the link valid even when publishers race.
-func (p *Publisher) publish(ctx context.Context, data []byte) error {
+// Stream sequences are global. Link each publication to the latest known
+// message on this subject, independently of other archives.
+func (p *Publisher) publish(ctx context.Context, data []byte) (acked bool, err error) {
 	s := p.source
 	id := uuid.NewString()
 	for attempt := 0; attempt < 32; attempt++ {
-		var prev uint64
+		var retained uint64
 		last, err := s.Stream.GetLastMsgForSubject(ctx, s.subject)
 		if err == nil {
-			prev = last.Sequence
+			retained = last.Sequence
 		} else if !errors.Is(err, js.ErrMsgNotFound) {
-			return err
+			return false, err
+		}
+		known, version, err := p.position.read(ctx)
+		if err != nil {
+			return false, err
+		}
+		// A replacement stream can already have reached the same sequence.
+		// A stale publisher must never advance a different generation's position.
+		info, err := s.Stream.Info(ctx)
+		if err != nil {
+			return false, err
+		}
+		if info.Created.UTC().Format(time.RFC3339Nano) != s.generation {
+			return false, errors.New("JetStream stream replaced, reopen the publisher")
 		}
 		msg := nats.NewMsg(s.subject)
 		msg.Data = data
-		msg.Header.Set(previousHeader, strconv.FormatUint(prev, 10))
-		_, err = s.PublishMsg(ctx, msg, js.WithExpectStream(StreamName), js.WithExpectLastSequencePerSubject(prev), js.WithMsgID(id))
-		var api *js.APIError
-		if !errors.As(err, &api) || api.ErrorCode != js.JSErrCodeStreamWrongLastSequence {
-			return err
+		msg.Header.Set(previousHeader, strconv.FormatUint(max(known, retained), 10))
+		ack, err := s.PublishMsg(ctx, msg, js.WithExpectStream(StreamName), js.WithExpectLastSequencePerSubject(retained), js.WithMsgID(id))
+		if err == nil {
+			// The payload is durable, even if the separate position update fails.
+			return true, p.position.advance(ctx, s.JetStream, ack.Sequence, version)
+		}
+		if !sequenceConflict(err) {
+			return false, err
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-time.After(time.Duration(attempt+1) * time.Millisecond):
 		}
 	}
-	return errors.New("JetStream publish contention")
+	return false, errors.New("JetStream publish contention")
 }

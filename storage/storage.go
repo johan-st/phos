@@ -19,6 +19,38 @@ var (
 	ErrInvalidBatch  = errors.New("invalid span batch")
 )
 
+// TraceLimitError identifies the span IDs that would exceed one trace's
+// storage limits. The whole batch was rolled back. A caller that can report
+// partial coverage may retry without those IDs, including all their versions.
+type TraceLimitError struct {
+	TraceID     string
+	RejectedIDs []string
+}
+
+func (e *TraceLimitError) Error() string { return "trace size limit reached" }
+func (e *TraceLimitError) Unwrap() error { return ErrLimit }
+
+// RetrySpans returns the batch without the rejected trace/span pairs.
+// Span IDs can repeat across traces. Remove every version of a rejected
+// pair so that an earlier version cannot take the place of a correction.
+func (e *TraceLimitError) RetrySpans(spans []phos.Snapshot) []phos.Snapshot {
+	rejected := make(map[string]bool, len(e.RejectedIDs))
+	for _, id := range e.RejectedIDs {
+		rejected[id] = true
+	}
+	kept := make([]phos.Snapshot, 0, len(spans))
+	for _, span := range spans {
+		trace := span.TraceID
+		if trace == "" {
+			trace = span.ID
+		}
+		if trace != e.TraceID || !rejected[span.ID] {
+			kept = append(kept, span)
+		}
+	}
+	return kept
+}
+
 // Sink accepts completed spans. A successful write means the destination
 // committed the batch or acknowledged publication to durable storage.
 type Sink interface {
@@ -26,7 +58,8 @@ type Sink interface {
 }
 
 // PartialWriteError reports a durably written prefix of a split batch.
-// Retry only spans[Written:]. Ordinary sink errors report no confirmed prefix.
+// Retry only spans[Written:]. Written may equal the full length if a metadata
+// update failed after publication. Ordinary sink errors report no confirmed prefix.
 type PartialWriteError struct {
 	Written int
 	Err     error

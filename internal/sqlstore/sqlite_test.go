@@ -9,6 +9,16 @@ import (
 	"github.com/johan-st/phos/storage"
 )
 
+func TestLegacyUnknownDuration(t *testing.T) {
+	var s storage.Summary
+	if err := decodeSummary([]byte(`{"trace_id":"old","start_ms":1730002000000,"end_ms":0,"duration_ms":-9223372036854.775}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	if !s.UnknownDuration || s.Duration != 0 || s.TraceID != "old" {
+		t.Fatal("negative duration in legacy summary", s)
+	}
+}
+
 func TestNewTraceByteLimit(t *testing.T) {
 	p := phos.Snapshot{TraceID: "trace", ID: "span"}
 	raw, err := tracejsonl.Marshal(p)

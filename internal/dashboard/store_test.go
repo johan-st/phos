@@ -238,6 +238,78 @@ func TestDashboardNativeResumeAndSourceIsolation(t *testing.T) {
 		t.Fatal("source reset did not catch up")
 	}
 }
+func TestNativeTraceLimitProgress(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "native.db")
+	writer, err := newNativeTestStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	source, err := newSQLiteQuerySource(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	_, store, archive := storedApp(t)
+	if err = store.bindOrigin(ctx, "native:"+originID(path), "Native ingestion"); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(1_730_000_000, 0).UTC()
+	p := phos.Snapshot{TraceID: "full", ID: "excess", Name: "web:request", TimeStart: start, TimeEnd: start.Add(time.Millisecond)}
+	seed := make([]phos.Snapshot, 25_000)
+	for i := range seed {
+		seed[i] = p
+		seed[i].ID = fmt.Sprint(i)
+	}
+	if err = store.ingest(ctx, seed, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	sync := func() {
+		t.Helper()
+		if caught, err := store.syncNative(ctx, source); err != nil || !caught {
+			t.Fatalf("native follower stalled: caught=%t err=%v", caught, err)
+		}
+	}
+	writer.Append(p)
+	valid := p
+	valid.TraceID = "unrelated"
+	writer.Append(valid)
+	correction := seed[0]
+	correction.Failed = true
+	writer.Append(correction)
+	sync()
+	rev, err := store.Stamp(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spans, err := store.Trace(ctx, valid.TraceID, rev); err != nil || len(spans) != 1 {
+		t.Fatal("lost unrelated trace", len(spans), err)
+	}
+	if page, err := store.backend.Search(ctx, searchQuery{TraceID: "full"}, rev); err != nil ||
+		len(page.Summaries) != 1 || page.Summaries[0].Spans != len(seed) || page.Summaries[0].Errors != 1 {
+		t.Fatal("lost correction", page, err)
+	}
+	writer.Append(p) // A fully rejected page must also advance, exactly once.
+	sync()
+	sync()
+	if after, err := store.Stamp(ctx); err != nil || after != rev {
+		t.Fatal("checkpoint-only page changed the data revision", after, err)
+	}
+	reader, err := openDashboardStore(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for _, s := range []*dashboardStore{store, reader} {
+		h := s.Health()
+		if !h.Incomplete || h.RetentionGap || h.Checkpoint != 4 || h.DroppedSpans != 2 ||
+			!strings.Contains(h.Notice, "2 spans") || strings.Contains(h.Notice, "JetStream") {
+			t.Fatalf("native progress: %+v", h)
+		}
+	}
+}
+
 func TestDashboardDemoImportOfflineAndResume(t *testing.T) {
 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	requests := 0

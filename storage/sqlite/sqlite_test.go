@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/johan-st/phos"
 	"github.com/johan-st/phos/storage"
@@ -41,6 +42,53 @@ func TestExistingArchive(t *testing.T) {
 	}
 	if cp, e := s.Checkpoint(context.Background(), "input"); e != nil || cp.Value != "resume" {
 		t.Fatal(cp, e)
+	}
+}
+
+func TestCorrectionUsesOriginalBucketKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	start := time.Unix(1_730_001_000, 0).UTC()
+	p := phos.Snapshot{TraceID: "trace", ID: "span", Name: "billing:charge", TimeStart: start.Add(123 * time.Millisecond)}
+	if _, err := db.Ingest(ctx, storage.Batch{Spans: []phos.Snapshot{p}}); err != nil {
+		t.Fatal(err)
+	}
+	// Older writers could index the unresolved names while storing the resolved snapshot.
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.Exec(`UPDATE dashboard_spans SET service='legacy',operation='unresolved';
+		UPDATE dashboard_buckets SET service='legacy',operation='unresolved'`); err != nil {
+		t.Fatal(err)
+	}
+	p.Name = "orders:submit"
+	rev, err := db.Ingest(ctx, storage.Batch{Spans: []phos.Snapshot{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		service, operation string
+		want               int
+	}{
+		{"legacy", "unresolved", 0},
+		{"billing", "charge", 0},
+		{"orders", "submit", 1},
+	} {
+		q := storage.Query{From: start.UnixMilli(), To: start.Add(time.Minute).UnixMilli(), Service: tc.service, Operation: tc.operation}
+		buckets, err := db.Buckets(ctx, q, rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := buckets[0].Spans; got != tc.want {
+			t.Errorf("%s/%s: got %d spans, want %d", tc.service, tc.operation, got, tc.want)
+		}
 	}
 }
 

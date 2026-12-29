@@ -16,6 +16,7 @@ import (
 	"github.com/johan-st/phos/exporter/batch"
 	"github.com/johan-st/phos/internal/testserver"
 	"github.com/johan-st/phos/jetstream"
+	"github.com/johan-st/phos/storage"
 )
 
 func TestJetStreamDashboard(t *testing.T) {
@@ -82,6 +83,37 @@ func TestJetStreamDashboard(t *testing.T) {
 				t.Fatal("reader progress", h)
 			}
 		})
+	}
+}
+
+func TestSavedTraceLimitNotice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive.db")
+	store, err := openDashboardStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.backend.Ingest(t.Context(), storage.Batch{
+		Source:     "jetstream:prod:generation",
+		Checkpoint: &storage.Checkpoint{Name: "nats:prod", Sequence: 17, Value: `{"dropped_spans":2}`},
+	})
+	if closeErr := store.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	reader, err := New(Config{StoreDB: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	response := httptest.NewRecorder()
+	reader.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/dashboard/metadata", nil))
+	var m sourceMetadata
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &m) != nil {
+		t.Fatal(response.Code)
+	}
+	h := m.Health
+	if h.Checkpoint != 17 || !h.Incomplete || h.DroppedSpans != 2 || h.RetentionGap ||
+		!strings.Contains(h.Notice, "2 spans") || strings.Contains(h.Notice, "retention gap") {
+		t.Fatalf("incorrect limit notice after restart: %+v", h)
 	}
 }
 

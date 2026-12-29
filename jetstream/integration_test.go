@@ -144,7 +144,7 @@ func TestDeliveryAndRecovery(t *testing.T) {
 	if err = m.DoubleAck(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if h := c.Health(); !h.Incomplete || h.Checkpoint != 5 {
+	if h := c.Health(); !h.Incomplete || !h.RetentionGap || h.Checkpoint != 5 || h.DroppedSpans != 0 {
 		t.Fatal("undetected gap", h)
 	}
 	// Disable both caches. Historical and current reads still come from SQL.
@@ -172,6 +172,157 @@ func TestDeliveryAndRecovery(t *testing.T) {
 	testserver.Eventually(t, func() bool { return !c.Health().CacheAvailable })
 	if c.Health().Checkpoint != 6 {
 		t.Fatal("cache blocked progress")
+	}
+}
+
+func TestSubjectExpiry(t *testing.T) {
+	for _, mode := range []string{"same", "other", "restart"} {
+		t.Run(mode, func(t *testing.T) { testSubjectExpiry(t, mode) })
+	}
+}
+
+func testSubjectExpiry(t *testing.T, mode string) {
+	nc := testserver.NATS(t)
+	ctx := t.Context()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "idle.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p, err := NewPublisher(ctx, nc, "idle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accept := func(id string, wantGap bool) {
+		t.Helper()
+		if err := p.WriteBatch(ctx, []phos.Snapshot{{TraceID: "idle", ID: id}}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewConsumer(ctx, nc, "idle", db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		m, err := c.consumer.Next(js.FetchMaxWait(3 * time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = c.commit(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		if err = m.DoubleAck(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if h := c.Health(); h.Incomplete != wantGap || h.RetentionGap != wantGap {
+			t.Fatal("unexpected coverage after expiry", id, h)
+		}
+	}
+	accept("one", false)
+	info, err := p.source.Stream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expire := func() {
+		t.Helper()
+		cfg := info.Config
+		cfg.MaxAge, cfg.Duplicates = time.Second, 500*time.Millisecond
+		if _, err = p.source.JetStream.UpdateStream(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		testserver.Eventually(t, func() bool {
+			info, e := p.source.Stream.Info(ctx)
+			return e == nil && info.State.Msgs == 0
+		})
+		if _, err = p.source.JetStream.UpdateStream(ctx, info.Config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire()
+	// An unrelated subject advancing the stream during an idle period is not a gap.
+	p, err = NewPublisher(ctx, nc, "idle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewPublisher(ctx, nc, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = other.WriteBatch(ctx, []phos.Snapshot{{ID: "other"}}); err != nil {
+		t.Fatal(err)
+	}
+	accept("two", false)
+	cp, err := db.Checkpoint(ctx, "nats:idle")
+	if err != nil || cp.Sequence != 3 || cp.Value != "" {
+		t.Fatal("persisted false gap", cp, err)
+	}
+	// A different publisher can own the last unconsumed delivery.
+	sender := p
+	if mode == "other" {
+		sender, err = NewPublisher(ctx, nc, "idle")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = sender.WriteBatch(ctx, []phos.Snapshot{{ID: "lost"}}); err != nil {
+		t.Fatal(err)
+	}
+	expire()
+	if mode == "restart" {
+		p, err = NewPublisher(ctx, nc, "idle")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	accept("three", true)
+	accept("four", true)
+}
+
+func TestPositionOrderAndGeneration(t *testing.T) {
+	nc := testserver.NATS(t)
+	ctx := t.Context()
+	p, err := NewPublisher(ctx, nc, "positions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "second"} {
+		if err = p.WriteBatch(ctx, []phos.Snapshot{{ID: id}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Simulate a delayed acknowledgment after the next publisher committed.
+	if err := p.position.advance(ctx, p.source.JetStream, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if seq, _, err := p.position.read(ctx); err != nil || seq != 2 {
+		t.Fatalf("position went backwards: %d %v", seq, err)
+	}
+	if info, err := p.position.stream.Info(ctx); err != nil || info.State.Msgs != 1 {
+		t.Fatal("position history grew", info, err)
+	}
+	if err := p.source.DeleteStream(ctx, StreamName); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := NewPublisher(ctx, nc, "positions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq, _, err := fresh.position.read(ctx); err != nil || seq != 0 {
+		t.Fatal("position leaked across stream replacement", seq, err)
+	}
+	if err = p.WriteBatch(ctx, []phos.Snapshot{{ID: "stale"}}); err == nil {
+		t.Fatal("accepted old publisher after replacement")
+	}
+	if err = fresh.WriteBatch(ctx, []phos.Snapshot{{ID: "new"}}); err != nil {
+		t.Fatal(err)
+	}
+	if seq, _, err := fresh.position.read(ctx); err != nil || seq != 1 {
+		t.Fatal("new stream position", seq, err)
+	}
+	if err = fresh.WriteBatch(ctx, []phos.Snapshot{{ID: "next"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.WriteBatch(ctx, []phos.Snapshot{{ID: "stale"}}); err == nil {
+		t.Fatal("old publisher reused matching sequence in a replacement stream")
 	}
 }
 

@@ -90,8 +90,10 @@ func TestOversizedNewTraceRollsBack(t *testing.T) {
 		spans[i] = phos.Snapshot{TraceID: "large", ID: strconv.Itoa(i)}
 	}
 	batch := storage.Batch{Spans: spans, Checkpoint: &storage.Checkpoint{Name: "source", Sequence: 1}}
-	if _, err := db.Ingest(ctx, batch); !errors.Is(err, storage.ErrLimit) {
-		t.Fatalf("expected trace limit, got %v", err)
+	var limit *storage.TraceLimitError
+	if _, err := db.Ingest(ctx, batch); !errors.Is(err, storage.ErrLimit) || !errors.As(err, &limit) ||
+		limit.TraceID != "large" || len(limit.RejectedIDs) != 1 || limit.RejectedIDs[0] != "25000" {
+		t.Fatalf("expected the 25,001st span to exceed the limit, got %v", err)
 	}
 	if cp, err := db.Checkpoint(ctx, "source"); err != nil || cp.Sequence != 0 {
 		t.Fatal(cp, err)

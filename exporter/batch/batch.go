@@ -138,28 +138,45 @@ func (e *Exporter) write(parent context.Context, spans []phos.Snapshot) (int, er
 	}
 	ctx, cancel := context.WithTimeout(parent, e.cfg.WriteTimeout)
 	defer cancel()
-	for attempt := 0; ; attempt++ {
+	var rejected error
+	for attempt := 0; ; {
 		if err := ctx.Err(); err != nil {
-			return written, err
+			return written, errors.Join(rejected, err)
 		}
-		err := e.sink.WriteBatch(ctx, spans[written:])
+		err := e.sink.WriteBatch(ctx, spans)
 		if err == nil {
-			return len(spans), nil
+			return written + len(spans), rejected
 		}
 		var partial *storage.PartialWriteError
-		if errors.As(err, &partial) && partial.Written > 0 && partial.Written < len(spans)-written {
+		if errors.As(err, &partial) && partial.Written > 0 && partial.Written <= len(spans) {
 			written += partial.Written
+			spans = spans[partial.Written:]
 			err = partial.Err
+			if len(spans) == 0 {
+				return written, errors.Join(rejected, err)
+			}
+		}
+		// A trace limit rolls back the batch. Keep the error for Flush and
+		// Shutdown, but give the remaining spans a chance to commit.
+		var limit *storage.TraceLimitError
+		if errors.As(err, &limit) {
+			kept := limit.RetrySpans(spans)
+			if len(kept) > 0 && len(kept) < len(spans) {
+				rejected = errors.Join(rejected, err)
+				spans = kept
+				continue
+			}
 		}
 		if attempt == 3 || errors.Is(err, storage.ErrOrigin) || errors.Is(err, storage.ErrReadOnly) ||
 			errors.Is(err, storage.ErrWriterLost) || errors.Is(err, storage.ErrLimit) ||
 			errors.Is(err, storage.ErrInvalidBatch) || errors.Is(err, context.Canceled) {
-			return written, err
+			return written, errors.Join(rejected, err)
 		}
 		select {
 		case <-ctx.Done():
-			return written, ctx.Err()
+			return written, errors.Join(rejected, ctx.Err())
 		case <-time.After(50 * time.Millisecond << attempt):
+			attempt++
 		}
 	}
 }
@@ -187,7 +204,7 @@ func (e *Exporter) Flush(ctx context.Context) error {
 
 func (e *Exporter) loss() error {
 	if e.stats.Failed == 0 && e.stats.Dropped == 0 {
-		return nil
+		return e.lastErr
 	}
 	return errors.Join(fmt.Errorf("batch: %d failed, %d dropped", e.stats.Failed, e.stats.Dropped), e.lastErr)
 }

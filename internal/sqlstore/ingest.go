@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/johan-st/phos"
 	"github.com/johan-st/phos/internal/projection"
@@ -45,8 +47,40 @@ func save(ctx context.Context, tx *sql.Tx, name, value string) error {
 	return err
 }
 
-func updateBucket(ctx context.Context, tx *sql.Tx, changed map[projection.Key]*projection.Cell, p phos.Snapshot, sign int) error {
-	k := projection.KeyFor(p)
+// Indexes, summaries and buckets must agree with the persisted snapshot.
+// Reuse the encoded values for dynamic attributes so LogValue runs only once.
+func projectionSpan(p phos.Snapshot, raw []byte) (phos.Snapshot, error) {
+	if needsDecode(p) {
+		return tracejsonl.Unmarshal(raw)
+	}
+	// JSON preserves wall time only. Discard monotonic readings for durations.
+	p.TimeStart = p.TimeStart.Round(0)
+	p.TimeEnd = p.TimeEnd.Round(0)
+	return p, nil
+}
+
+func needsDecode(p phos.Snapshot) bool {
+	_, start := p.TimeStart.Zone()
+	_, end := p.TimeEnd.Zone()
+	if start%60 != 0 || end%60 != 0 || !utf8.ValidString(p.ID) || !utf8.ValidString(p.TraceID) ||
+		!utf8.ValidString(p.ParentID) || !utf8.ValidString(p.Name) {
+		return true
+	}
+	for _, a := range p.Attrs {
+		switch a.Value.Kind() {
+		case slog.KindString:
+			if !utf8.ValidString(a.Value.String()) {
+				return true
+			}
+		case slog.KindInt64, slog.KindUint64, slog.KindFloat64, slog.KindBool, slog.KindDuration:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func updateBucket(ctx context.Context, tx *sql.Tx, changed map[projection.Key]*projection.Cell, k projection.Key, p phos.Snapshot, sign int) error {
 	b := changed[k]
 	if b == nil {
 		b = &projection.Cell{}
@@ -107,6 +141,14 @@ func (s *Store) Ingest(ctx context.Context, batch storage.Batch) (storage.Revisi
 	if len(batch.Spans) > 0 {
 		changes, err = s.applySpans(ctx, tx, batch.Spans, r.MaxSeq+1)
 		if err != nil {
+			var limit *storage.TraceLimitError
+			if errors.As(err, &limit) {
+				ids, e := rejectedSpans(ctx, tx, batch.Spans, limit.TraceID, r.MaxSeq)
+				if e != nil {
+					return storage.Revision{}, e
+				}
+				limit.RejectedIDs = ids
+			}
 			return storage.Revision{}, err
 		}
 	}
@@ -188,16 +230,13 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 		if e != nil {
 			return nil, e
 		}
-		if len(raw) > maxTraceBytes {
-			return nil, storage.ErrLimit
-		}
 		id := traceKey(p)
+		if len(raw) > maxTraceBytes {
+			return nil, &storage.TraceLimitError{TraceID: id}
+		}
 		old := pg.current[[2]string{id, p.ID}]
-		if fresh := traces[id]; fresh != nil {
-			if e = fresh.add(p, raw); e != nil {
-				return nil, e
-			}
-		} else if s.session == nil {
+		fresh := traces[id]
+		if fresh == nil && s.session == nil {
 			e = lookup.QueryRowContext(ctx, id, p.ID).Scan(&old)
 			if e != nil && !errors.Is(e, sql.ErrNoRows) {
 				return nil, e
@@ -206,30 +245,46 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 		if bytes.Equal(old, raw) {
 			continue
 		}
+		span, e := projectionSpan(p, raw)
+		if e != nil {
+			return nil, e
+		}
+		if fresh != nil {
+			if e = fresh.add(span, raw); e != nil {
+				return nil, &storage.TraceLimitError{TraceID: id}
+			}
+		}
 		if old != nil {
 			previous, e := tracejsonl.Unmarshal(old)
 			if e != nil {
 				return nil, e
 			}
-			if e = updateBucket(ctx, tx, buckets, previous, -1); e != nil {
+			// Older rows may have been indexed under unresolved names. Debit the
+			// bucket that was credited, even if the snapshot has different names.
+			var prior projection.Key
+			var start int64
+			e = tx.QueryRowContext(ctx, `UPDATE dashboard_spans SET hi=$1 WHERE trace=$2 AND id=$3 AND hi IS NULL
+				RETURNING start,service,operation`, seq, id, p.ID).Scan(&start, &prior.Service, &prior.Operation)
+			if e != nil {
 				return nil, e
 			}
-			if _, e = tx.ExecContext(ctx, `UPDATE dashboard_spans SET hi=$1 WHERE trace=$2 AND id=$3 AND hi IS NULL`, seq, id, p.ID); e != nil {
+			prior.Start = projection.BucketStart(start)
+			if e = updateBucket(ctx, tx, buckets, prior, previous, -1); e != nil {
 				return nil, e
 			}
 		}
-		service, operation := projection.SpanNames(p)
+		key := projection.KeyFor(span)
 		if s.session != nil {
-			pg.add(id, p.ID, p.TimeStart.UnixMilli(), service, operation, raw)
+			pg.add(id, p.ID, span.TimeStart.UnixMilli(), key.Service, key.Operation, raw)
 			if len(pg.raw) >= 256 || pg.size >= maxTraceBytes {
 				if e = pg.flush(ctx, tx, seq); e != nil {
 					return nil, e
 				}
 			}
-		} else if _, e = insert.ExecContext(ctx, id, p.ID, seq, p.TimeStart.UnixMilli(), service, operation, raw); e != nil {
+		} else if _, e = insert.ExecContext(ctx, id, p.ID, seq, span.TimeStart.UnixMilli(), key.Service, key.Operation, raw); e != nil {
 			return nil, e
 		}
-		if e = updateBucket(ctx, tx, buckets, p, 1); e != nil {
+		if e = updateBucket(ctx, tx, buckets, key, span, 1); e != nil {
 			return nil, e
 		}
 		if _, known := traces[id]; !known {
@@ -247,6 +302,9 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 			var err error
 			members, err = readStoredTrace(ctx, tx, id, seq)
 			if err != nil {
+				if errors.Is(err, storage.ErrLimit) {
+					return nil, &storage.TraceLimitError{TraceID: id}
+				}
 				return nil, err
 			}
 		}
