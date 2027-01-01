@@ -746,7 +746,10 @@ fn update_message(model: Model, msg: Msg) -> #(Model, List(Command)) {
     ApplyFilters if model.v3 -> {
       let pairs =
         list.map(
-          ["operation", "max_dur", "errors", "attr", "exact_trace"],
+          [
+            "service_namespace", "operation", "max_dur", "errors", "attr",
+            "exact_trace",
+          ],
           fn(key) { #(key, dict.get(model.extra, key) |> result.unwrap("")) },
         )
       navigate_search(
@@ -828,13 +831,17 @@ fn update_message(model: Model, msg: Msg) -> #(Model, List(Command)) {
       }
     }
     Connected(generation)
-      if model.v3 && generation == model.generation && model.connection != Paused
+      if model.v3
+      && generation == model.generation
+      && model.connection != Paused
     -> #(Model(..model, connection: Live), [
       FetchSearch(search_resume(model), generation),
       After(30_000, Renew(generation)),
     ])
     Renew(generation)
-      if model.v3 && generation == model.generation && model.connection != Paused
+      if model.v3
+      && generation == model.generation
+      && model.connection != Paused
     -> #(model, [OpenSearchStream(search_resume(model), generation)])
     Retry(generation)
       if model.v3
@@ -1166,9 +1173,7 @@ fn update_message(model: Model, msg: Msg) -> #(Model, List(Command)) {
         column_hover: tooltip.hide(model.column_hover),
         preview_column: "",
       ),
-      [
-        UnwatchPointer,
-      ],
+      [UnwatchPointer],
     )
     KeyPressed(_, _) -> #(model, [])
     ResizeStarted(pane, x) -> {
@@ -1238,9 +1243,7 @@ fn update_message(model: Model, msg: Msg) -> #(Model, List(Command)) {
           sidebar_width: width,
           preferred_sidebar_width: Some(width),
         ),
-        [
-          Persist("sidebarWidth", int.to_string(width)),
-        ],
+        [Persist("sidebarWidth", int.to_string(width))],
       )
     }
     ResetWidth(_) -> {
@@ -1251,9 +1254,7 @@ fn update_message(model: Model, msg: Msg) -> #(Model, List(Command)) {
           inspector_width: width,
           preferred_inspector_width: Some(width),
         ),
-        [
-          Persist("inspectorWidth", int.to_string(width)),
-        ],
+        [Persist("inspectorWidth", int.to_string(width))],
       )
     }
     ViewportChanged(width) -> #(
@@ -1274,11 +1275,7 @@ fn update_message(model: Model, msg: Msg) -> #(Model, List(Command)) {
   }
 }
 
-fn navigate(
-  model: Model,
-  route: String,
-  push: Bool,
-) -> #(Model, List(Command)) {
+fn navigate(model: Model, route: String, push: Bool) -> #(Model, List(Command)) {
   // Display-only navigation owns neither the search nor the trace transfer.
   // This also handles Back/Forward between display modes without invalidating
   // callbacks, drafts, or the selected event.
@@ -1463,17 +1460,8 @@ pub fn filter_route(route: String, draft: Draft) -> String {
     |> list.filter(fn(pair) {
       !list.contains(
         [
-          "q",
-          "service",
-          "min_dur",
-          "failed_only",
-          "trace_id",
-          "include_trace",
-          "exact_trace",
-          "span_id",
-          "event_ix",
-          "page",
-          "detail_page",
+          "q", "service", "min_dur", "failed_only", "trace_id", "include_trace",
+          "exact_trace", "span_id", "event_ix", "page", "detail_page",
         ],
         pair.0,
       )
@@ -1644,21 +1632,9 @@ pub fn search_route(route: String) -> String {
   |> list.filter(fn(p) {
     list.contains(
       [
-        "q",
-        "service",
-        "operation",
-        "min_dur",
-        "max_dur",
-        "errors",
-        "failed_only",
-        "attr",
-        "exact_trace",
-        "from",
-        "to",
-        "window",
-        "sort",
-        "cursor",
-        "refresh",
+        "q", "service", "service_namespace", "operation", "min_dur", "max_dur",
+        "errors", "failed_only", "attr", "exact_trace", "from", "to", "window",
+        "sort", "cursor", "refresh",
       ],
       p.0,
     )
@@ -1770,10 +1746,7 @@ fn navigate_search(
   #(reproject(next), commands)
 }
 
-fn receive_search(
-  model: Model,
-  frame: search.Frame,
-) -> #(Model, List(Command)) {
+fn receive_search(model: Model, frame: search.Frame) -> #(Model, List(Command)) {
   case search.apply(model.search, frame) {
     Error(_) -> #(Model(..model, search: search.empty()), [
       FetchSearch(search_route(model.route), model.generation),

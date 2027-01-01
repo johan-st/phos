@@ -104,12 +104,33 @@ The importer prints the dashboard URL query for the imported interval.
 - `/dashboard/spans` and `/dashboard/live` alias schema-3 search and streaming.
 
 Queries accept `window` in milliseconds (default 15 minutes), or fixed `from`
-and `to` Unix milliseconds, `service`, `operation`, `exact_trace`, repeated
+and `to` Unix milliseconds, `service`, `service_namespace`, `operation`, `exact_trace`, repeated
 `attr=key=value`, full text `q`, trace-duration `min_dur`/`max_dur` in milliseconds,
 `errors=all|with|without`, `sort=latest|slowest|errors`, and opaque `cursor`.
 Structured predicates and the interval match the same span; duration/errors
 inspect the complete available trace. Root HTTP status is separate from
 recorded descendant errors; absent status remains unknown.
+
+### Service namespace
+
+The waterfall, Ancestry and selected span show the span kind and the
+emitting service. For example, `CLIENT shop.web` means the span has
+`service.namespace=shop` and `service.name=web`. Overview shows the
+individual fields. Missing or empty namespaces leave the name unqualified.
+The original attributes remain available under Attributes.
+
+- `service=web` searches for the local service name across namespaces.
+- `service_namespace=shop` restricts the search to that exact namespace.
+- `service_namespace=shop&service=web` requires both values on one span.
+
+Service facets and trace summaries carry the optional `service_namespace`
+separately. A dot in a name is literal. Selecting a service in the overview
+applies both fields when a namespace is present. A trace summary describes
+its root even when a child matched the filters.
+
+Namespace filters read the original spans. Existing archives remain readable.
+Previously materialized summaries and counts can lack namespace information
+until those spans are reprocessed.
 
 Pages contain at most 100 summaries. Aggregates cover matching stored data,
 independent of the displayed page. Retained query watermarks keep pagination

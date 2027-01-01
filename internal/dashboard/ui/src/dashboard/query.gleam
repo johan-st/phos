@@ -40,16 +40,8 @@ pub fn feed(route: String) -> String {
     |> list.filter(fn(p) {
       list.contains(
         [
-          "q",
-          "service",
-          "min_dur",
-          "failed_only",
-          "window",
-          "from",
-          "to",
-          "limit",
-          "exact_trace",
-          "include_trace",
+          "q", "service", "service_namespace", "min_dur", "failed_only",
+          "window", "from", "to", "limit", "exact_trace", "include_trace",
         ],
         p.0,
       )

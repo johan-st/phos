@@ -113,20 +113,40 @@ func textMatches(s phos.Snapshot, query string) bool {
 }
 
 func SpanNames(s phos.Snapshot) (string, string) {
-	service, operation, ok := strings.Cut(s.Name, ":")
-	if !ok {
-		operation = s.Name
-		service = ""
-	}
+	var service, operation string
 	for _, a := range s.Attrs {
-		if a.Key == "service.name" {
+		if a.Key == "service.name" && a.Value.Kind() == slog.KindString && a.Value.String() != "" {
 			service = a.Value.String()
 		}
 		if a.Key == "operation" {
 			operation = a.Value.String()
 		}
 	}
+	// A colon inside an explicitly named service's operation is literal.
+	// Only strip a legacy prefix when it agrees with the resource.
+	prefix, rest, prefixed := strings.Cut(s.Name, ":")
+	if prefixed && service == "" {
+		service = prefix
+	}
+	if operation == "" {
+		operation = s.Name
+		if prefixed && prefix == service && rest != "" {
+			operation = rest
+		}
+	}
 	return service, operation
+}
+
+// Namespace is independent of the service name. Dots in either value are
+// literal, so a displayed label must never be split to recover the identity.
+func Namespace(s phos.Snapshot) string {
+	for i := len(s.Attrs) - 1; i >= 0; i-- {
+		a := s.Attrs[i]
+		if a.Key == "service.namespace" && a.Value.Kind() == slog.KindString {
+			return a.Value.String()
+		}
+	}
+	return ""
 }
 
 func FlattenAttrs(attrs []slog.Attr, prefix string, out map[string]string) {
@@ -147,6 +167,9 @@ func MatchSpan(s phos.Snapshot, q storage.Query) bool {
 	}
 	svc, op := SpanNames(s)
 	if q.Service != "" && !strings.EqualFold(svc, q.Service) || q.Operation != "" && op != q.Operation {
+		return false
+	}
+	if q.ServiceNamespace != "" && Namespace(s) != q.ServiceNamespace {
 		return false
 	}
 	if len(q.Attributes) == 0 {
@@ -192,6 +215,7 @@ func Summarize(spans []phos.Snapshot) storage.Summary {
 		if !rootFound && (p.ParentID == "" || !hasRoot && !ids[p.ParentID]) {
 			rootFound = true
 			t.Service, t.Operation = SpanNames(p)
+			t.ServiceNamespace = Namespace(p)
 			if p.ParentID == "" {
 				for _, a := range p.Attrs {
 					switch a.Key {
@@ -231,6 +255,12 @@ func SummaryMatches(t storage.Summary, q storage.Query) bool {
 	return (q.TraceID == "" || t.TraceID == q.TraceID) && (q.Errors != "with" || t.Errors > 0) && (q.Errors != "without" || t.Errors == 0)
 }
 
+// The time index covers service and operation. Namespace predicates need the
+// original span, including on archives written before namespaces were indexed.
+func IndexCompatible(q storage.Query) bool {
+	return q.ServiceNamespace == "" && q.Text == "" && len(q.Attributes) == 0
+}
+
 func BucketCompatible(q storage.Query) bool {
-	return q.TraceID == "" && q.Text == "" && len(q.Attributes) == 0 && q.MinDuration == 0 && q.MaxDuration == 0 && (q.Errors == "" || q.Errors == "all")
+	return IndexCompatible(q) && q.TraceID == "" && q.MinDuration == 0 && q.MaxDuration == 0 && (q.Errors == "" || q.Errors == "all")
 }

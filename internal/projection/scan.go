@@ -51,7 +51,7 @@ func Visit(ctx context.Context, reader storage.Reader, q storage.Query, r storag
 // Output streams unbounded results into a caller-owned spool.
 type Output struct {
 	Summary func(storage.Summary) error
-	Facets  func(string, string, int) error
+	Facets  func(namespace, service, operation string, count int) error
 }
 
 const MaxQueryTime = 9223372036854
@@ -107,11 +107,11 @@ func Scan(ctx context.Context, reader storage.Reader, q storage.Query, r storage
 		}
 		return nil
 	}
-	facets := func(service, operation string, count int) error {
+	facets := func(namespace, service, operation string, count int) error {
 		if count == 0 || out.Facets == nil {
 			return nil
 		}
-		return out.Facets(service, operation, count)
+		return out.Facets(namespace, service, operation, count)
 	}
 	if p, ok := reader.(projected); ok && BucketCompatible(q) {
 		if err := p.Summaries(ctx, q, r, summary); err != nil {
@@ -121,14 +121,22 @@ func Scan(ctx context.Context, reader storage.Reader, q storage.Query, r storage
 			b, col := &a.Buckets[i], &stats[i]
 			emit := func(k Key, c Cell) error {
 				AddCounts(b, c.Counts)
-				col.AddFacets(k.Service, k.Operation, c.Counts.Spans)
 				for v, n := range c.Histogram {
 					col.AddDuration(v, n)
 					if err := hist.RecordValues(v, n); err != nil {
 						return err
 					}
 				}
-				return facets(k.Service, k.Operation, c.Counts.Spans)
+				remaining := c.Counts.Spans
+				for ns, n := range c.Namespaces {
+					col.AddFacets(ns, k.Service, k.Operation, n)
+					if err := facets(ns, k.Service, k.Operation, n); err != nil {
+						return err
+					}
+					remaining -= n
+				}
+				col.AddFacets("", k.Service, k.Operation, remaining)
+				return facets("", k.Service, k.Operation, remaining)
 			}
 			lo, hi := (b.From+Width-1)/Width*Width, b.To/Width*Width
 			if lo >= hi {
@@ -168,7 +176,7 @@ func Scan(ctx context.Context, reader storage.Reader, q storage.Query, r storage
 					}
 				}
 				svc, op := SpanNames(p)
-				if err := facets(svc, op, 1); err != nil {
+				if err := facets(Namespace(p), svc, op, 1); err != nil {
 					return err
 				}
 			}

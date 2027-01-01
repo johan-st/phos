@@ -243,10 +243,7 @@ pub fn render(model: s.Model) -> Element(s.Msg) {
   )
 }
 
-fn column_summary(
-  model: s.Model,
-  bucket: search.Bucket,
-) -> List(Element(s.Msg)) {
+fn column_summary(model: s.Model, bucket: search.Bucket) -> List(Element(s.Msg)) {
   let width = bucket.to - bucket.from
   [
     h.div([a.class("column-heading")], [
@@ -361,8 +358,9 @@ fn breakdown(title: String, facet: search.Facet) -> Element(s.Msg) {
     h.div(
       [],
       list.map(facet.values, fn(value) {
-        h.div([a.class("column-facet"), tooltip.hint(value.value)], [
-          h.span([], [text(value.value)]),
+        let label = f.service_label(value.service_namespace, value.value)
+        h.div([a.class("column-facet"), tooltip.hint(label)], [
+          h.span([], [text(label)]),
           h.strong([], [text(int.to_string(value.count))]),
         ])
       }),
@@ -399,21 +397,30 @@ fn facet(
   facet: search.Facet,
 ) -> Element(s.Msg) {
   let selected = query.get(model.route, key)
+  let namespace = case key {
+    "service" -> query.get(model.route, "service_namespace")
+    _ -> ""
+  }
+  let filter_route = fn(value, ns) {
+    let pairs = [#(key, value), #("cursor", "")]
+    query.set(model.route, case key {
+      "service" -> [#("service_namespace", ns), ..pairs]
+      _ -> pairs
+    })
+  }
   h.section([a.class("overview-facet")], [
     h.div([a.class("facet-heading")], [
       h.strong([], [text(title)]),
       h.span([], [text("spans")]),
     ]),
-    case selected {
-      "" -> text("")
-      _ ->
+    case selected, namespace {
+      "", "" -> text("")
+      _, _ ->
         h.button(
           [
             a.type_("button"),
             a.class("facet-clear"),
-            e.on_click(
-              s.Navigate(query.set(model.route, [#(key, ""), #("cursor", "")])),
-            ),
+            e.on_click(s.Navigate(filter_route("", ""))),
           ],
           [text("Clear " <> title <> " filter")],
         )
@@ -421,26 +428,23 @@ fn facet(
     h.div(
       [],
       list.map(facet.values, fn(value) {
+        let label = f.service_label(value.service_namespace, value.value)
+        let active =
+          selected == value.value && namespace == value.service_namespace
+        let route = case active {
+          True -> filter_route("", "")
+          False -> filter_route(value.value, value.service_namespace)
+        }
         h.button(
           [
             a.type_("button"),
             a.class("facet-value"),
-            tooltip.hint(value.value),
-            a.attribute("aria-pressed", s.bool_string(selected == value.value)),
-            e.on_click(
-              s.Navigate(
-                query.set(model.route, [
-                  #(key, case selected == value.value {
-                    True -> ""
-                    False -> value.value
-                  }),
-                  #("cursor", ""),
-                ]),
-              ),
-            ),
+            tooltip.hint(label),
+            a.attribute("aria-pressed", s.bool_string(active)),
+            e.on_click(s.Navigate(route)),
           ],
           [
-            h.span([], [text(value.value)]),
+            h.span([], [text(label)]),
             h.span([], [text(int.to_string(value.count))]),
           ],
         )

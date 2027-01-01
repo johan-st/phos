@@ -56,26 +56,34 @@ func Buckets(from, to int64) ([]storage.Bucket, int64) {
 }
 
 type FacetCounts struct {
-	counts map[string]int
+	counts map[facetKey]int
 	other  int
 }
 
-func (f *FacetCounts) Add(value string) {
-	f.AddCount(value, 1)
+type facetKey struct{ namespace, value string }
+
+// FacetLabelOK keeps the same display limits for live and archived results.
+func FacetLabelOK(namespace, value string) bool {
+	return value != "" && len(value) <= 256 && len(namespace) <= 256
 }
 
-func (f *FacetCounts) AddCount(value string, n int) {
+func (f *FacetCounts) Add(value string) {
+	f.AddCount("", value, 1)
+}
+
+func (f *FacetCounts) AddCount(namespace, value string, n int) {
 	if n <= 0 {
 		return
 	}
 	if f.counts == nil {
-		f.counts = map[string]int{}
+		f.counts = map[facetKey]int{}
 	}
-	if value == "" || len(value) > 256 || len(f.counts) >= 1000 && f.counts[value] == 0 {
+	key := facetKey{namespace, value}
+	if !FacetLabelOK(namespace, value) || len(f.counts) >= 1000 && f.counts[key] == 0 {
 		f.other += n
 		return
 	}
-	f.counts[value] += n
+	f.counts[key] += n
 }
 
 // Query-local summaries reuse the persisted sparse duration histogram. Only
@@ -87,15 +95,15 @@ type Accumulator struct {
 
 func (b *Accumulator) AddSpan(p phos.Snapshot) {
 	svc, op := SpanNames(p)
-	b.AddFacets(svc, op, 1)
+	b.AddFacets(Namespace(p), svc, op, 1)
 	if !p.TimeEnd.IsZero() && !p.TimeEnd.Before(p.TimeStart) {
 		b.AddDuration(HistogramValue(p), 1)
 	}
 }
 
-func (b *Accumulator) AddFacets(svc, op string, n int) {
-	b.services.AddCount(svc, n)
-	b.operations.AddCount(op, n)
+func (b *Accumulator) AddFacets(namespace, svc, op string, n int) {
+	b.services.AddCount(namespace, svc, n)
+	b.operations.AddCount("", op, n)
 }
 
 func (b *Accumulator) AddDuration(v, n int64) {
@@ -128,12 +136,15 @@ func FinishBucketStats(buckets []storage.Bucket, stats []Accumulator) {
 
 func (f FacetCounts) Result() storage.Facet {
 	out := storage.Facet{Values: []storage.FacetValue{}, Other: f.other}
-	for value, count := range f.counts {
-		out.Values = append(out.Values, storage.FacetValue{Value: value, Count: count})
+	for key, count := range f.counts {
+		out.Values = append(out.Values, storage.FacetValue{Value: key.value, Count: count, ServiceNamespace: key.namespace})
 	}
 	sort.Slice(out.Values, func(i, j int) bool {
 		if out.Values[i].Count != out.Values[j].Count {
 			return out.Values[i].Count > out.Values[j].Count
+		}
+		if out.Values[i].ServiceNamespace != out.Values[j].ServiceNamespace {
+			return out.Values[i].ServiceNamespace < out.Values[j].ServiceNamespace
 		}
 		return out.Values[i].Value < out.Values[j].Value
 	})

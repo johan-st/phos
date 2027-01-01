@@ -93,8 +93,43 @@ fn compare_spans(a: s.Span, b: s.Span) {
   }
 }
 
-fn split_name(name: String) -> #(String, String) {
-  string.split_once(name, ":") |> result.unwrap(#("", name))
+type Names {
+  Names(service: String, namespace: String, operation: String)
+}
+
+// Keep the service and namespace independent, even when either contains dots.
+// Older Phos traces can carry the service in a "service:operation" prefix.
+fn names(span: s.Span) -> Names {
+  let #(prefix, rest) =
+    string.split_once(span.name, ":") |> result.unwrap(#("", span.name))
+  let identity =
+    list.fold(span.attrs, Names(prefix, "", ""), fn(acc, attr) {
+      case attr.kind, attr.key {
+        "string", "service.name" if attr.value != "" ->
+          Names(..acc, service: attr.value)
+        "string", "service.namespace" -> Names(..acc, namespace: attr.value)
+        "string", "operation" -> Names(..acc, operation: attr.value)
+        _, _ -> acc
+      }
+    })
+  case identity.operation {
+    "" if identity.service == prefix && rest != "" ->
+      Names(..identity, operation: rest)
+    "" -> Names(..identity, operation: span.name)
+    _ -> identity
+  }
+}
+
+// The dashboard feed carries Phos enum values, including for OTLP imports.
+fn span_kind(kind: Int) -> String {
+  case kind {
+    0 -> "INTERNAL"
+    1 -> "SERVER"
+    2 -> "CLIENT"
+    3 -> "PRODUCER"
+    4 -> "CONSUMER"
+    _ -> "UNKNOWN"
+  }
 }
 
 fn root(spans: List(s.Span)) -> s.Span {
@@ -144,7 +179,8 @@ fn attrs(items: List(s.Attr)) -> List(p.Attr) {
 
 fn matches(t: Trace, route: String) -> Bool {
   let search = string.lowercase(q.get(route, "q"))
-  let svc = q.get(route, "service")
+  let svc = string.lowercase(q.get(route, "service"))
+  let namespace = q.get(route, "service_namespace")
   let haystack =
     t.id
     <> " "
@@ -187,19 +223,18 @@ fn matches(t: Trace, route: String) -> Bool {
     )
   { q.get(route, "failed_only") == "" || t.errors > 0 }
   && {
-    svc == ""
-    || string.lowercase(split_name(t.root.name).0) == string.lowercase(svc)
+    { svc == "" && namespace == "" }
+    || list.any(t.spans, fn(span) {
+      let n = names(span)
+      { svc == "" || string.lowercase(n.service) == svc }
+      && { namespace == "" || n.namespace == namespace }
+    })
   }
   && t.end -. t.start >=. int.to_float(q.number(route, "min_dur", 0))
   && { search == "" || string.contains(string.lowercase(haystack), search) }
 }
 
-fn select_href(
-  route: String,
-  trace: String,
-  span: String,
-  event: Int,
-) -> String {
+fn select_href(route: String, trace: String, span: String, event: Int) -> String {
   q.set(route, [
     #("trace_id", trace),
     #("span_id", span),
@@ -245,7 +280,7 @@ pub fn page_index(data: s.Data, route: String, index: Index) -> p.Page {
   let traces = dict.values(index.traces)
   let services =
     traces
-    |> list.map(fn(t) { split_name(t.root.name).0 })
+    |> list.flat_map(fn(t) { list.map(t.spans, fn(s) { names(s).service }) })
     |> list.filter(fn(x) { x != "" })
     |> list.unique
     |> list.sort(string.compare)
@@ -306,13 +341,15 @@ pub fn page_index(data: s.Data, route: String, index: Index) -> p.Page {
   let summaries =
     list.map(visible, fn(t) {
       let dur = t.end -. t.start
+      let n = names(t.root)
       let href = q.set(select_href(route, t.id, "", -1), [#("detail_page", "")])
       p.Trace(
         t.id,
         f.short(t.id),
         t.root.name,
-        split_name(t.root.name).0,
-        split_name(t.root.name).1,
+        n.service,
+        n.namespace,
+        n.operation,
         f.timestamp(t.start),
         f.age(t.start, data.now),
         f.exact_duration(dur),
@@ -347,6 +384,7 @@ pub fn page_index(data: s.Data, route: String, index: Index) -> p.Page {
       q.get(route, "failed_only") != "",
       q.get(route, "error_path") != "",
       q.get(route, "service"),
+      q.get(route, "service_namespace"),
       q.number(route, "min_dur", 0),
       services,
       case sort {
@@ -627,12 +665,16 @@ fn detail(
   let rows =
     list.flat_map(shown, fn(n) {
       let s = n.span
+      let identity = names(s)
       let events = sorted_events(s)
       let width = f.percent(s.end -. s.start, duration)
       let href = select_href(route, t.id, s.id, -1)
       let row =
         p.Row(
           "span",
+          span_kind(s.kind),
+          identity.service,
+          identity.namespace,
           s.id,
           -1,
           f.short(s.id),
@@ -679,6 +721,9 @@ fn detail(
             let href = select_href(route, t.id, s.id, ix)
             p.Row(
               "event",
+              "",
+              "",
+              "",
               s.id,
               ix,
               f.short(s.id),
@@ -721,6 +766,9 @@ fn detail(
           p.ItemDetail(
             ..item,
             kind: "event",
+            span_kind: "",
+            service_name: "",
+            service_namespace: "",
             name: e.name,
             operation_name: "",
             parent_span_id: span.id,
@@ -755,11 +803,14 @@ fn detail(
         f.duration(duration *. int.to_float(i) /. 5.0),
       )
     })
+  let root = names(t.root)
   #(
     Some(p.TraceDetail(
       t.id,
       f.short(t.id),
       t.root.name,
+      root.service,
+      root.namespace,
       f.timestamp(t.start),
       f.exact_duration(t.end -. t.start),
       list.length(t.spans),
@@ -800,13 +851,10 @@ fn item(
       )
     })
   let attributes = attrs(span.attrs)
+  let identity = names(span)
+  let role = span_kind(span.kind)
   let overview_keys = [
-    "service",
-    "operation",
-    "status_code",
-    "status_text",
-    "method",
-    "path",
+    "service", "operation", "status_code", "status_text", "method", "path",
   ]
   let overview =
     list.append(
@@ -815,6 +863,16 @@ fn item(
         True -> [p.Attr("parent", span.parent_id)]
         False -> []
       },
+    )
+  let overview =
+    list.append(
+      overview,
+      [
+        p.Attr("span kind", role),
+        p.Attr("service.namespace", identity.namespace),
+        p.Attr("service.name", identity.service),
+      ]
+        |> list.filter(fn(a) { a.value != "" }),
     )
   let overview =
     list.append(
@@ -834,6 +892,7 @@ fn item(
   }
   p.ItemDetail(
     "span",
+    role,
     span.trace_id,
     span.id,
     f.short(span.id),
@@ -842,8 +901,9 @@ fn item(
       |> result.map(fn(p) { p.name })
       |> result.unwrap(""),
     span.name,
-    split_name(span.name).0,
-    split_name(span.name).1,
+    identity.service,
+    identity.namespace,
+    identity.operation,
     f.timestamp(span.start),
     f.timestamp(span.end),
     "",
@@ -856,7 +916,17 @@ fn item(
     span.parent_id == "" || !dict.has_key(by_id, span.parent_id),
     span.id == first,
     cause,
-    list.map(path, fn(a) { p.Ancestor(a.name, a.id, a.failed) }),
+    list.map(path, fn(a) {
+      let n = names(a)
+      p.Ancestor(
+        a.name,
+        a.id,
+        a.failed,
+        span_kind(a.kind),
+        n.service,
+        n.namespace,
+      )
+    }),
     overview,
     groups,
     list.length(span.events),
@@ -889,7 +959,8 @@ fn attr_group(key: String) -> String {
       || key == "server.address"
       || key == "net.transport"
     -> "HTTP"
-    _ if key == "cluster" || key == "region" || key == "zone" -> "Infrastructure"
+    _ if key == "cluster" || key == "region" || key == "zone" ->
+      "Infrastructure"
     _
       if key == "user_id"
       || key == "account_id"
@@ -904,12 +975,7 @@ fn attr_group(key: String) -> String {
         #("Messaging", ["messaging.", "queue."]),
         #("Infrastructure", ["k8s.", "cloud.", "deployment."]),
         #("Runtime", [
-          "otel.",
-          "build.",
-          "release.",
-          "trace.",
-          "worker.",
-          "job.",
+          "otel.", "build.", "release.", "trace.", "worker.", "job.",
         ]),
       ]
       |> list.find(fn(g) {
@@ -922,14 +988,8 @@ fn attr_group(key: String) -> String {
 
 fn group_attrs(attributes: List(p.Attr)) -> List(p.AttrGroup) {
   [
-    "HTTP",
-    "Database",
-    "Cache",
-    "Messaging",
-    "Infrastructure",
-    "Identity",
-    "Runtime",
-    "Other",
+    "HTTP", "Database", "Cache", "Messaging", "Infrastructure", "Identity",
+    "Runtime", "Other",
   ]
   |> list.filter_map(fn(name) {
     let items = list.filter(attributes, fn(a) { attr_group(a.key) == name })

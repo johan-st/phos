@@ -16,9 +16,15 @@ pub fn hint(value: String) -> a.Attribute(msg) {
 }
 
 pub fn span_preview(row: protocol.Row) -> String {
+  let identity =
+    [
+      row.span_kind,
+      format.service_label(row.service_namespace, row.service_name),
+    ]
+    |> list.filter(fn(value) { value != "" })
   string.join(
     [
-      row.name,
+      string.join(list.append(identity, [row.name]), " "),
       "Span: " <> row.span_id,
       case row.kind {
         "event" -> "Event at: " <> row.time_label

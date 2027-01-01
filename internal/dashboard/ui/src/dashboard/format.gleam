@@ -3,6 +3,14 @@ import gleam/int
 import gleam/result
 import gleam/string
 
+// Keep the values separate in queries and cache entries. Either can contain dots.
+pub fn service_label(namespace: String, name: String) -> String {
+  case namespace, name {
+    "", _ | _, "" -> name
+    _, _ -> namespace <> "." <> name
+  }
+}
+
 // Native date/number formatting only; no mutable state or browser effects.
 @external(javascript, "./format_ffi.mjs", "fixed")
 pub fn fixed(value: Float, places: Int) -> String

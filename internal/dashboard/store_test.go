@@ -38,6 +38,76 @@ func storeBatch(t *testing.T, s *dashboardStore, items []phos.Snapshot) {
 		}
 	}
 }
+
+func TestServiceNamespacesAcrossSearchAndBuckets(t *testing.T) {
+	start := time.Unix(1_730_000_000, 0).UTC()
+	span := func(trace, id, parent, ns, service string) phos.Snapshot {
+		return phos.Snapshot{
+			TraceID: trace, ID: id, ParentID: parent, Name: "request",
+			TimeStart: start, TimeEnd: start.Add(time.Millisecond),
+			Attrs: []slog.Attr{slog.String("service.namespace", ns), slog.String("service.name", service)},
+		}
+	}
+	items := []phos.Snapshot{
+		span("one", "root", "", "shop", "web"),
+		span("one", "child", "root", "billing", "worker"),
+		span("two", "root", "", "billing", "web"),
+		span("three", "root", "", "", "web"),
+	}
+	app, store, _ := storedApp(t)
+	storeBatch(t, store, items)
+	raw, _ := searchFixture(t, items)
+	window := fmt.Sprintf("from=%d&to=%d", start.UnixMilli(), start.Add(time.Minute).UnixMilli())
+	for _, tc := range []struct {
+		filter        string
+		traces, spans int
+	}{
+		{"", 3, 4},
+		{"&service=web", 3, 3},
+		{"&service_namespace=billing", 2, 2},
+		{"&service_namespace=billing&service=web", 1, 1},
+		{"&service_namespace=shop&service=worker", 0, 0},
+		{"&service_namespace=billing&service=worker&exact_trace=one", 1, 1},
+	} {
+		f := searchDone(t, app, window+tc.filter)
+		want := searchDone(t, raw, window+tc.filter)
+		if !f.Coverage.Complete || f.Aggregates.Spans != tc.spans || f.Aggregates.Traces != tc.traces ||
+			!reflect.DeepEqual(f.Aggregates, want.Aggregates) {
+			t.Fatalf("namespace filter %q: %+v, %d traces, %d spans, services %+v vs %+v", tc.filter, f.Coverage,
+				f.Aggregates.Traces, f.Aggregates.Spans, f.Aggregates.Services, want.Aggregates.Services)
+		}
+	}
+	f := searchDone(t, app, window+"&service=web")
+	want := []facetValue{
+		{Value: "web", Count: 1},
+		{Value: "web", ServiceNamespace: "billing", Count: 1},
+		{Value: "web", ServiceNamespace: "shop", Count: 1},
+	}
+	if !reflect.DeepEqual(f.Aggregates.Services.Values, want) ||
+		!reflect.DeepEqual(f.Aggregates.Buckets[0].Stats.Services.Values, want) ||
+		!reflect.DeepEqual(f.Aggregates.Operations.Values, []facetValue{{Value: "request", Count: 3}}) {
+		t.Fatalf("service or operation counts: %+v, %+v", f.Aggregates.Services, f.Aggregates.Operations)
+	}
+	f = searchDone(t, app, window+"&service_namespace=billing&service=worker")
+	if len(f.Summaries) != 1 || f.Summaries[0].Service != "web" || f.Summaries[0].ServiceNamespace != "shop" {
+		t.Fatalf("child filter changed the root identity: %+v", f.Summaries)
+	}
+	// A correction can move a span between namespaces in the same SQL cell.
+	storeBatch(t, store, []phos.Snapshot{span("two", "root", "", "shop", "web")})
+	f = searchDone(t, app, window+"&service=web&refresh=1")
+	if got := f.Aggregates.Services.Values; len(got) != 2 || got[0].ServiceNamespace != "shop" || got[0].Count != 2 || got[1] != want[0] {
+		t.Fatalf("stale service counts after correction: %+v", got)
+	}
+	// Long namespaces are still searchable, but shouldn't inflate facet labels.
+	long := strings.Repeat("x", 257)
+	storeBatch(t, store, []phos.Snapshot{span("four", "root", "", long, "web")})
+	f = searchDone(t, app, window+"&service_namespace="+long)
+	if f.Aggregates.Services.Other != 1 || len(f.Aggregates.Services.Values) != 0 ||
+		len(f.Summaries) != 1 || f.Summaries[0].ServiceNamespace != long {
+		t.Fatalf("oversized service namespace: %+v, %+v", f.Aggregates.Services, f.Summaries)
+	}
+}
+
 func TestDashboardStoreBeyondLimitsRestartAndStablePages(t *testing.T) {
 	app, store, path := storedApp(t)
 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)

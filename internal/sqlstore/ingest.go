@@ -80,7 +80,34 @@ func needsDecode(p phos.Snapshot) bool {
 	return false
 }
 
-func updateBucket(ctx context.Context, tx *sql.Tx, changed map[projection.Key]*projection.Cell, k projection.Key, p phos.Snapshot, sign int) error {
+// A correction to an old span must not debit a newer span's namespace.
+// On the first write to a legacy cell, recover its counts as of the start
+// of this transaction. Some rows may already have been replaced at seq.
+func restoreNamespaces(ctx context.Context, tx *sql.Tx, k projection.Key, seq int64, counts map[string]int) error {
+	rows, err := tx.QueryContext(ctx, `SELECT raw FROM dashboard_spans
+		WHERE start >= $1 AND start < $2 AND service=$3 AND operation=$4
+		AND lo < $5 AND (hi IS NULL OR hi >= $5)`, k.Start, k.Start+projection.Width, k.Service, k.Operation, seq)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return err
+		}
+		p, err := tracejsonl.Unmarshal(raw)
+		if err != nil {
+			return err
+		}
+		if ns := projection.Namespace(p); ns != "" {
+			counts[ns]++
+		}
+	}
+	return rows.Err()
+}
+
+func updateBucket(ctx context.Context, tx *sql.Tx, changed map[projection.Key]*projection.Cell, k projection.Key, p phos.Snapshot, sign int, seq int64) error {
 	b := changed[k]
 	if b == nil {
 		b = &projection.Cell{}
@@ -92,6 +119,14 @@ func updateBucket(ctx context.Context, tx *sql.Tx, changed map[projection.Key]*p
 			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if b.Namespaces == nil {
+			b.Namespaces = make(map[string]int)
+			if b.Counts.Spans > 0 {
+				if err := restoreNamespaces(ctx, tx, k, seq, b.Namespaces); err != nil {
+					return err
+				}
+			}
 		}
 		changed[k] = b
 	}
@@ -269,7 +304,7 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 				return nil, e
 			}
 			prior.Start = projection.BucketStart(start)
-			if e = updateBucket(ctx, tx, buckets, prior, previous, -1); e != nil {
+			if e = updateBucket(ctx, tx, buckets, prior, previous, -1, seq); e != nil {
 				return nil, e
 			}
 		}
@@ -284,7 +319,7 @@ func (s *Store) applySpans(ctx context.Context, tx *sql.Tx, spans []phos.Snapsho
 		} else if _, e = insert.ExecContext(ctx, id, p.ID, seq, span.TimeStart.UnixMilli(), key.Service, key.Operation, raw); e != nil {
 			return nil, e
 		}
-		if e = updateBucket(ctx, tx, buckets, key, span, 1); e != nil {
+		if e = updateBucket(ctx, tx, buckets, key, span, 1, seq); e != nil {
 			return nil, e
 		}
 		if _, known := traces[id]; !known {

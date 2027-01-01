@@ -41,6 +41,9 @@ pub fn actual_go_snapshot_decodes_test() {
   data.page.summary.total_traces |> should.equal(2)
   data.page.summary.error_traces |> should.equal(1)
   data.page.selected_item |> should.not_equal(option.None)
+  let assert option.Some(item) = data.page.selected_item
+  item.service_namespace |> should.equal("")
+  item.span_kind |> should.equal("")
 }
 
 pub fn event_navigation_and_marker_links_test() {
@@ -216,14 +219,8 @@ pub fn markup_escapes_trace_data_and_retains_dashboard_sections_test() {
   let html = model() |> view.render |> element.to_string
   for_each(
     [
-      "trace-summary",
-      "trace-dashboard",
-      "trace-list",
-      "trace-detail",
-      "span-detail",
-      "waterfall-fill",
-      "ROOT_CAUSE",
-      "&lt;script&gt;",
+      "trace-summary", "trace-dashboard", "trace-list", "trace-detail",
+      "span-detail", "waterfall-fill", "ROOT_CAUSE", "&lt;script&gt;",
     ],
     fn(expected) { string.contains(html, expected) |> should.be_true },
   )

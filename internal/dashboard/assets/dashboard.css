@@ -1408,6 +1408,14 @@ body.is-resizing-sidebar {
   white-space: nowrap;
 }
 
+.trace-detail-title .badge-svc {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .trace-detail-id {
   flex-shrink: 0;
   color: var(--muted);
@@ -1692,9 +1700,8 @@ body.is-resizing-sidebar {
 
 .span-name {
   font-weight: 700;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .span-item-meta {
@@ -1750,6 +1757,18 @@ body.is-resizing-sidebar {
   background: var(--panel-2);
   color: var(--text);
   border: 1px solid var(--border);
+  text-transform: none;
+  letter-spacing: normal;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.badge-kind {
+  color: var(--accent);
+  background: color-mix(in oklch, var(--accent) 10%, var(--dark-bg));
+  border: 1px solid color-mix(in oklch, var(--accent) 26%, var(--dark-bg));
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .waterfall-legend {
@@ -1952,8 +1971,9 @@ body.is-resizing-sidebar {
 
 .span-detail-tabs {
   display: flex;
-  gap: 8px;
-  padding: 10px 12px 0;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px 10px 0;
   border-bottom: 1px solid var(--panel-inspector-border);
   position: sticky;
   top: 0;
@@ -1962,7 +1982,9 @@ body.is-resizing-sidebar {
 }
 
 .span-detail-tab {
-  padding: 6px 10px;
+  flex: 1 0 auto;
+  font-size: 0.8rem;
+  padding: 7px 5px;
   border: 1px solid var(--panel-inspector-border);
   border-bottom: none;
   background: oklch(from var(--panel-inspector-bg-2) l c h / 0.92);
@@ -2557,7 +2579,7 @@ body.is-resizing-sidebar {
 
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
   gap: 1px;
   padding: 6px 8px;
   background: var(--surface-solid);
@@ -2579,6 +2601,7 @@ body.is-resizing-sidebar {
 
 .summary-value {
   font-size: 0.85em;
+  overflow-wrap: anywhere;
 }
 
 .summary-err {
@@ -2587,11 +2610,9 @@ body.is-resizing-sidebar {
 }
 
 .ancestry-path {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  align-items: center;
-  padding: 6px 8px;
+  display: grid;
+  gap: 10px;
+  padding: 10px;
   background: var(--surface-solid);
   border: 1px solid var(--border);
   border-radius: 0;
@@ -2600,11 +2621,29 @@ body.is-resizing-sidebar {
 
 .ancestry-node {
   color: var(--muted);
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ancestry-node + .ancestry-node {
+  padding-left: 1rem;
+}
+
+.ancestry-operation {
+  flex-basis: 100%;
 }
 
 .ancestry-node:last-child {
-  color: var(--text);
   font-weight: 700;
+}
+
+.ancestry-node:last-child:not(.ancestry-failed) {
+  color: var(--text);
 }
 
 .ancestry-failed {
@@ -2612,7 +2651,10 @@ body.is-resizing-sidebar {
 }
 
 .ancestry-sep {
-  color: var(--border);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  color: var(--muted);
 }
 
 .badge-first-err {
@@ -2788,10 +2830,6 @@ details[open] > .section-toggle::before {
     justify-content: space-between;
   }
 
-  .span-detail-tabs {
-    flex-wrap: wrap;
-  }
-
   .attr-row {
     grid-template-columns: 1fr;
   }
@@ -2807,6 +2845,7 @@ details[open] > .section-toggle::before {
 .stable-status .search-cache-menu { margin-left: auto; }
 
 @media (max-width: 600px) {
+  .dashboard-overview-slot { max-height: min(230px, 30dvh); }
   .search-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); height: 56px; gap: 4px 8px; }
   .search-actions > :last-child { margin-left: 0; }
   .search-actions button { font-size: 10px; padding-inline: 4px; }
@@ -2826,10 +2865,6 @@ details[open] > .section-toggle::before {
   .panel-inspector .attr-row,
   .panel-inspector .attr-row-compact {
     grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
-  }
-
-  .panel-inspector .span-detail-tabs {
-    flex-wrap: wrap;
   }
 }
 

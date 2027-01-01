@@ -10,6 +10,8 @@ type Page struct {
 
 // Query selects spans in [From, To) in Unix milliseconds. Duration filters
 // apply to the entire trace and exclude unknown durations when set.
+// Service matches the local name across namespaces. ServiceNamespace restricts
+// the same span to an exact OpenTelemetry service.namespace.
 // Offset and Limit page the sorted summaries.
 // A zero To selects all history from From, or the last Window milliseconds
 // if Window is positive. Pin explicit bounds for repeatable live pagination.
@@ -17,6 +19,7 @@ type Query struct {
 	Offset, Limit                                   int
 	From, To, Window                                int64
 	Text, Service, Operation, TraceID, Errors, Sort string
+	ServiceNamespace                                string
 	MinDuration, MaxDuration                        int64
 	Attributes                                      map[string]string
 }
@@ -28,19 +31,20 @@ type Revision struct {
 }
 
 type Summary struct {
-	TraceID         string  `json:"trace_id"`
-	Name            string  `json:"name"`
-	Service         string  `json:"service"`
-	Operation       string  `json:"operation"`
-	Start           float64 `json:"start_ms"`
-	End             float64 `json:"end_ms"`
-	Duration        float64 `json:"duration_ms"`
-	UnknownDuration bool    `json:"unknown_duration,omitempty"`
-	Spans           int     `json:"span_count"`
-	Events          int     `json:"event_count"`
-	Errors          int     `json:"error_count"`
-	RootStatus      string  `json:"root_status"`
-	Incomplete      bool    `json:"incomplete"`
+	TraceID          string  `json:"trace_id"`
+	Name             string  `json:"name"`
+	Service          string  `json:"service"`
+	ServiceNamespace string  `json:"service_namespace,omitempty"`
+	Operation        string  `json:"operation"`
+	Start            float64 `json:"start_ms"`
+	End              float64 `json:"end_ms"`
+	Duration         float64 `json:"duration_ms"`
+	UnknownDuration  bool    `json:"unknown_duration,omitempty"`
+	Spans            int     `json:"span_count"`
+	Events           int     `json:"event_count"`
+	Errors           int     `json:"error_count"`
+	RootStatus       string  `json:"root_status"`
+	Incomplete       bool    `json:"incomplete"`
 }
 
 type Bucket struct {
@@ -68,8 +72,9 @@ type LatencyBucket struct {
 }
 
 type FacetValue struct {
-	Value string `json:"value"`
-	Count int    `json:"count"`
+	Value            string `json:"value"`
+	Count            int    `json:"count"`
+	ServiceNamespace string `json:"service_namespace,omitempty"`
 }
 
 type Facet struct {

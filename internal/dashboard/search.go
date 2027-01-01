@@ -250,7 +250,7 @@ func (s *searchService) run(ctx context.Context, j *searchJob) {
 					_ = hist.RecordValue(min(d, 3600000000000))
 				}
 				svc, op := projection.SpanNames(p)
-				j.serviceCounts.Add(svc)
+				j.serviceCounts.AddCount(projection.Namespace(p), svc, 1)
 				j.operationCounts.Add(op)
 				if len(j.services) < 1000 && len(svc) <= 256 {
 					j.services[svc] = true
@@ -548,7 +548,7 @@ func (a *App) handleTrace(req requestMessage) responseMessage {
 	truncated = true
 	p := &chunk.Spans[0]
 	p.Attrs, p.Events, p.Errors, p.Links = []wireAttr{}, []wireEvent{}, []wireError{}, []wireLink{}
-	for _, field := range []*string{&p.Name, &chunk.Summary.Name, &chunk.Summary.Operation, &chunk.Summary.Service, &chunk.Summary.RootStatus} {
+	for _, field := range []*string{&p.Name, &chunk.Summary.Name, &chunk.Summary.Operation, &chunk.Summary.Service, &chunk.Summary.ServiceNamespace, &chunk.Summary.RootStatus} {
 		if len(*field) > 4096 {
 			*field = "[oversized value]"
 		}

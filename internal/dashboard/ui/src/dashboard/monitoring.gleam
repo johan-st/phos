@@ -205,6 +205,12 @@ pub fn cache_controls(model: s.Model) -> List(Element(s.Msg)) {
 pub fn filters(model: s.Model) -> List(Element(s.Msg)) {
   [
     field(
+      "service namespace",
+      extra(model, "service_namespace"),
+      fn(value) { s.ExtraChanged("service_namespace", value) },
+      "all namespaces",
+    ),
+    field(
       "operation",
       extra(model, "operation"),
       fn(value) { s.ExtraChanged("operation", value) },

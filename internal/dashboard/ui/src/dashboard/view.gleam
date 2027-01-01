@@ -1,4 +1,5 @@
 import dashboard/duration_view
+import dashboard/format as f
 import dashboard/monitoring
 import dashboard/protocol as p
 import dashboard/query
@@ -512,10 +513,7 @@ fn trace_list(page: p.Page) -> Element(s.Msg) {
                       True -> "✕"
                       False -> "·"
                     }),
-                    show(
-                      trace.service_name != "",
-                      span("badge badge-svc", trace.service_name),
-                    ),
+                    service_badge(trace.service_namespace, trace.service_name),
                     text(case trace.service_name {
                       "" -> trace.name
                       _ -> " " <> trace.operation_name
@@ -561,7 +559,8 @@ fn trace_detail(model: s.Model, page: p.Page) -> Element(s.Msg) {
     Some(trace) -> [
       h.div([a.class("trace-detail-header")], [
         h.div([a.class("trace-detail-title")], [
-          span("trace-detail-name", trace.name),
+          service_badge(trace.service_namespace, trace.service_name),
+          span("trace-detail-name", operation(trace.name, trace.service_name)),
           span("trace-detail-id", trace.short_trace_id),
         ]),
         h.div([a.class("trace-detail-stats")], [
@@ -718,6 +717,36 @@ fn trace_view_controls(
   )
 }
 
+fn service_badge(namespace: String, name: String) -> Element(s.Msg) {
+  show(
+    name != "",
+    h.span([a.class("badge badge-svc")], [
+      text(f.service_label(namespace, name)),
+    ]),
+  )
+}
+
+fn span_badges(
+  kind: String,
+  namespace: String,
+  service: String,
+) -> Element(s.Msg) {
+  element.fragment([
+    show(kind != "", span("badge badge-kind", kind)),
+    service_badge(namespace, service),
+  ])
+}
+
+// Imported spans may already include a legacy service prefix. Only strip
+// that exact prefix for display, keeping the original name on the row.
+fn operation(name: String, service: String) -> String {
+  case string.split_once(name, ":") {
+    Ok(#(prefix, rest)) if service != "" && prefix == service && rest != "" ->
+      rest
+    _ -> name
+  }
+}
+
 fn waterfall_row(row: p.Row, events_mode: String) -> Element(s.Msg) {
   let is_event = row.kind == "event"
   let guides =
@@ -773,7 +802,12 @@ fn waterfall_row(row: p.Row, events_mode: String) -> Element(s.Msg) {
                       False -> "✓"
                     },
                   ),
-                  span("span-name", row.name),
+                  span_badges(
+                    row.span_kind,
+                    row.service_namespace,
+                    row.service_name,
+                  ),
+                  span("span-name", operation(row.name, row.service_name)),
                   show(row.root, span("badge badge-root", "root")),
                   show(row.failed, span("badge badge-err", "err")),
                   show(
@@ -873,10 +907,7 @@ fn inspector(model: s.Model, page: p.Page) -> Element(s.Msg) {
     Some(item) -> [
       h.div([a.class("span-detail-header")], [
         h.div([a.class("span-detail-headline")], [
-          show(
-            item.service_name != "",
-            span("badge badge-svc", item.service_name),
-          ),
+          span_badges(item.span_kind, item.service_namespace, item.service_name),
           span("span-detail-name", case item.operation_name {
             "" -> item.name
             _ -> item.operation_name
@@ -1034,13 +1065,25 @@ fn overview(item: p.ItemDetail) -> List(Element(s.Msg)) {
         h.div(
           [a.class("ancestry-path")],
           list.index_map(item.ancestry, fn(node, index) {
-            element.fragment([
-              show(index > 0, span("ancestry-sep", "→")),
-              span(
-                "ancestry-node" <> when(node.failed, " ancestry-failed"),
-                node.name,
-              ),
-            ])
+            h.div(
+              [
+                a.class(
+                  "ancestry-node" <> when(node.failed, " ancestry-failed"),
+                ),
+              ],
+              [
+                show(index > 0, span("ancestry-sep", "↳")),
+                span_badges(
+                  node.span_kind,
+                  node.service_namespace,
+                  node.service_name,
+                ),
+                span(
+                  "ancestry-operation",
+                  operation(node.name, node.service_name),
+                ),
+              ],
+            )
           }),
         ),
       ]),
@@ -1158,6 +1201,7 @@ fn menu(
               which == s.FiltersMenu
                 && {
                 model.draft.service != ""
+                || query.get(model.route, "service_namespace") != ""
                 || model.draft.min_duration != ""
                 || model.draft.failed_only
               },
@@ -1335,6 +1379,7 @@ fn has_filters(f: p.Filters) -> Bool {
   || f.failed_only
   || f.error_path_only
   || f.service_filter != ""
+  || f.namespace_filter != ""
   || f.min_duration_ms > 0
   || f.sort_by != "latest"
 }

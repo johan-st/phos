@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 
@@ -160,8 +161,7 @@ func otlpSnapshot(span *trace.Span, shared []slog.Attr) (phos.Snapshot, error) {
 	case trace.Span_SPAN_KIND_CONSUMER:
 		p.Kind = phos.Consumer
 	}
-	p.Attrs = append(p.Attrs, shared...)
-	p.Attrs = append(p.Attrs, otlpAttrs(span.Attributes)...)
+	p.Attrs = mergeOTelAttrs(shared, otlpAttrs(span.Attributes))
 	for _, event := range span.Events {
 		if event.TimeUnixNano > math.MaxInt64 {
 			return phos.Snapshot{}, errors.New("invalid OTLP event timestamp")
@@ -180,6 +180,21 @@ func otlpSnapshot(span *trace.Span, shared []slog.Attr) (phos.Snapshot, error) {
 	}
 	normalizeOTelSpan(&p, span.Status.GetCode(), span.Status.GetMessage())
 	return p, nil
+}
+
+// Phos has one attribute list. Preserve the resource's service identity
+// when a span repeats a service key with a different value.
+func mergeOTelAttrs(resource, span []slog.Attr) []slog.Attr {
+	attrs := make([]slog.Attr, 0, len(resource)+len(span)+2)
+	attrs = append(attrs, resource...)
+	for _, a := range span {
+		if (a.Key == "service.name" || a.Key == "service.namespace") &&
+			slices.ContainsFunc(resource, func(r slog.Attr) bool { return r.Key == a.Key }) {
+			continue
+		}
+		attrs = append(attrs, a)
+	}
+	return attrs
 }
 
 func otlpAttrs(in []*common.KeyValue) []slog.Attr {
@@ -222,7 +237,7 @@ func normalizeOTelSpan(s *phos.Snapshot, code trace.Status_StatusCode, message s
 	var service string
 	s.Failed = code == trace.Status_STATUS_CODE_ERROR
 	for _, a := range s.Attrs {
-		if a.Key == "service.name" {
+		if a.Key == "service.name" && a.Value.Kind() == slog.KindString && a.Value.String() != "" {
 			service = a.Value.String()
 		}
 		if a.Key == "error" && a.Value.Kind() == slog.KindBool && a.Value.Bool() {

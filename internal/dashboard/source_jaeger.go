@@ -303,7 +303,7 @@ func (s *jaegerQuerySource) read(ctx context.Context, path string, params url.Va
 						if len(out) >= feedMaxSpans {
 							return errSourceLimit
 						}
-						attrs := append(otelAttrs(r.Resource.Attrs), otelAttrs(p.Attrs)...)
+						attrs := mergeOTelAttrs(otelAttrs(r.Resource.Attrs), otelAttrs(p.Attrs))
 						span := phos.Snapshot{ID: otelID(p.ID), TraceID: otelID(p.TraceID), ParentID: otelID(p.Parent), Name: p.Name, TimeStart: otelTime(p.Start), TimeEnd: otelTime(p.End), Kind: otelKind(p.Kind), Attrs: attrs}
 						var status trace.Status_StatusCode
 						switch strings.Trim(string(p.Status.Code), "\"") {

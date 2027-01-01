@@ -60,6 +60,7 @@ func parseSearchQuery(raw string, now time.Time) (searchQuery, error) {
 	}
 	q.Text = strings.TrimSpace(v.Get("q"))
 	q.Service = v.Get("service")
+	q.ServiceNamespace = v.Get("service_namespace")
 	q.Operation = v.Get("operation")
 	q.TraceID = v.Get("exact_trace")
 	q.Errors = v.Get("errors")

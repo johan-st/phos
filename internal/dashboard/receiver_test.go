@@ -125,6 +125,52 @@ func TestReceiveOTLP(t *testing.T) {
 	}
 }
 
+func TestOTLPResourceServiceNamespace(t *testing.T) {
+	app := receiveApp(t, filepath.Join(t.TempDir(), "services.db"))
+	const body = `{"resourceSpans":[
+	  {"resource":{"attributes":[
+	    {"key":"service.namespace","value":{"stringValue":"example.app"}},
+	    {"key":"service.name","value":{"stringValue":"web"}}
+	  ]},"scopeSpans":[{"spans":[{
+	    "traceId":"abcdef00000000000000000000000001","spanId":"0000000000000001",
+	    "name":"lookup","kind":3,"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000",
+	    "attributes":[{"key":"service.name","value":{"stringValue":"other"}},
+	                  {"key":"service.namespace","value":{"stringValue":"other"}}]
+	  }]}]},
+	  {"resource":{"attributes":[
+	    {"key":"service.namespace","value":{"stringValue":"example.app"}},
+	    {"key":"service.name","value":{"stringValue":"directory"}}
+	  ]},"scopeSpans":[{"spans":[{
+	    "traceId":"abcdef00000000000000000000000001","spanId":"0000000000000002","parentSpanId":"0000000000000001",
+	    "name":"lookup","kind":2,"startTimeUnixNano":"1700000000010000000","endTimeUnixNano":"1700000000050000000"
+	  }]}]}
+	]}`
+	if w := postSpans(app, "/v1/traces", otlpJSON, "", []byte(body)); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	f := searchDone(t, app, "from=1699999999000&to=1700000001000&service_namespace=example.app&service=directory&operation=lookup")
+	if f.Aggregates.Spans != 1 || len(f.Summaries) != 1 || f.Summaries[0].Service != "web" ||
+		f.Summaries[0].ServiceNamespace != "example.app" || f.Summaries[0].Operation != "lookup" {
+		t.Fatalf("search: %+v, %+v", f.Summaries, f.Aggregates.Services)
+	}
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/dashboard/trace?trace_id="+f.Summaries[0].TraceID, nil))
+	var detail traceChunk
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil || len(detail.Spans) != 2 {
+		t.Fatal(err, w.Body.String())
+	}
+	for i, service := range []string{"web", "directory"} {
+		p := detail.Spans[i]
+		attrs := map[string]string{}
+		for _, a := range p.Attrs {
+			attrs[a.Key] = a.Value
+		}
+		if attrs["service.namespace"] != "example.app" || attrs["service.name"] != service || attrs["operation"] != "lookup" {
+			t.Fatalf("span %d lost resource identity: %+v", i, p)
+		}
+	}
+}
+
 func TestNativeExporterToDashboard(t *testing.T) {
 	app := receiveApp(t, filepath.Join(t.TempDir(), "native.db"))
 	server := httptest.NewServer(app)

@@ -36,6 +36,27 @@ or NATS connection. Ctrl-C/SIGTERM closes streams and drains HTTP requests.
 See [dashboard documentation](internal/dashboard/README.md) for configuration,
 historical imports, API contracts and frontend development.
 
+### Service identity
+
+Phos follows the [OpenTelemetry service conventions](https://opentelemetry.io/docs/specs/semconv/resource/service/).
+Use `service.namespace` for the application and `service.name` for the logical
+service emitting the span. Services can share a process and exporter.
+Set both on the resource for OTLP, or use ordinary string attributes on
+each native Phos span.
+
+```go
+web := phos.WithAttrs(
+    slog.String("service.namespace", "shop"),
+    slog.String("service.name", "web"),
+)
+_, span := phos.NewSpan(ctx, "cart.lookup", web, phos.WithKind(phos.Client))
+span.End()
+```
+
+The dashboard displays `CLIENT shop.web`. A responder in the same trace can
+emit `SERVER shop.cart` for the same operation. The two durations overlap.
+Existing `service:operation` span names still work without attributes.
+
 ### Receive traces over HTTP
 
 Run `go run ./cmd/phos serve --receive --db .phos/receive.db` to accept

@@ -16,6 +16,7 @@ pub type Trace {
     id: String,
     name: String,
     service: String,
+    service_namespace: String,
     operation: String,
     start: Float,
     end: Float,
@@ -60,7 +61,7 @@ pub type Latency {
 }
 
 pub type FacetValue {
-  FacetValue(value: String, count: Int)
+  FacetValue(value: String, count: Int, service_namespace: String)
 }
 
 pub type Facet {
@@ -354,6 +355,7 @@ fn trace_decoder() {
   use id <- d.field("trace_id", d.string)
   use name <- d.field("name", d.string)
   use service <- d.field("service", d.string)
+  use service_namespace <- d.optional_field("service_namespace", "", d.string)
   use operation <- d.field("operation", d.string)
   use start <- d.field("start_ms", d.float)
   use end <- d.field("end_ms", d.float)
@@ -367,6 +369,7 @@ fn trace_decoder() {
     id,
     name,
     service,
+    service_namespace,
     operation,
     start,
     end,
@@ -416,7 +419,12 @@ fn facet_decoder() {
     d.list({
       use value <- d.field("value", d.string)
       use count <- d.field("count", d.int)
-      d.success(FacetValue(value, count))
+      use service_namespace <- d.optional_field(
+        "service_namespace",
+        "",
+        d.string,
+      )
+      d.success(FacetValue(value, count, service_namespace))
     }),
   )
   use other <- d.field("other", d.int)
@@ -554,6 +562,7 @@ pub fn page(data: Data, base: p.Page, route: String, now: Int) -> p.Page {
         f.short(t.id),
         t.name,
         t.service,
+        t.service_namespace,
         t.operation,
         f.timestamp(t.start),
         f.age(t.start, now),
@@ -709,6 +718,7 @@ fn encode_trace(t: Trace) {
     #("trace_id", json.string(t.id)),
     #("name", json.string(t.name)),
     #("service", json.string(t.service)),
+    #("service_namespace", json.string(t.service_namespace)),
     #("operation", json.string(t.operation)),
     #("start_ms", json.float(t.start)),
     #("end_ms", json.float(t.end)),
@@ -729,6 +739,7 @@ fn encode_facet(facet: Facet) {
         json.object([
           #("value", json.string(value.value)),
           #("count", json.int(value.count)),
+          #("service_namespace", json.string(value.service_namespace)),
         ])
       }),
     ),

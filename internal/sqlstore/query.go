@@ -324,7 +324,7 @@ func (s *Store) Search(ctx context.Context, q storage.Query, r storage.Revision)
 		return nil
 	}
 	var err error
-	if projection.BucketCompatible(q) || (q.TraceID != "" && q.Text == "" && len(q.Attributes) == 0) {
+	if projection.BucketCompatible(q) || (q.TraceID != "" && projection.IndexCompatible(q)) {
 		err = s.Summaries(ctx, q, r, func(t storage.Summary) error {
 			if projection.SummaryMatches(t, q) {
 				return emit(t)

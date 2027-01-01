@@ -96,6 +96,7 @@ fn detail(cursor: String, complete: Bool) -> search.Detail {
       "a",
       "op",
       "svc",
+      "",
       "op",
       1.0,
       2.0,

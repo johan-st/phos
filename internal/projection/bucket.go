@@ -24,6 +24,9 @@ func KeyFor(p phos.Snapshot) Key {
 type Cell struct {
 	Counts    storage.Bucket
 	Histogram map[int64]int64
+	// A persisted empty map distinguishes unqualified services from legacy
+	// cells that have never had their namespace counts computed.
+	Namespaces map[string]int
 }
 
 func (b *Cell) Apply(p phos.Snapshot, sign int) {
@@ -35,6 +38,15 @@ func (b *Cell) Apply(p phos.Snapshot, sign int) {
 	b.Counts.Spans += sign * delta.Spans
 	b.Counts.Errors += sign * delta.Errors
 	b.Counts.UnknownDuration += sign * delta.UnknownDuration
+	if ns := Namespace(p); ns != "" {
+		if b.Namespaces == nil {
+			b.Namespaces = make(map[string]int)
+		}
+		b.Namespaces[ns] += sign
+		if b.Namespaces[ns] <= 0 {
+			delete(b.Namespaces, ns)
+		}
+	}
 	for i, n := range delta.DurationCounts {
 		b.Counts.DurationCounts[i] += sign * n
 	}

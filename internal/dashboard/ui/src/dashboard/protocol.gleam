@@ -88,6 +88,7 @@ pub type Filters {
     failed_only: Bool,
     error_path_only: Bool,
     service_filter: String,
+    namespace_filter: String,
     min_duration_ms: Int,
     services: List(String),
     sort_by: String,
@@ -118,6 +119,11 @@ fn filters_decoder() -> decode.Decoder(Filters) {
   use failed_only <- decode.field("FailedOnly", decode.bool)
   use error_path_only <- decode.field("ErrorPathOnly", decode.bool)
   use service_filter <- decode.field("ServiceFilter", decode.string)
+  use namespace_filter <- decode.optional_field(
+    "NamespaceFilter",
+    "",
+    decode.string,
+  )
   use min_duration_ms <- decode.field("MinDurationMs", decode.int)
   use services <- decode.field("Services", nullable_list(decode.string))
   use sort_by <- decode.field("SortBy", decode.string)
@@ -145,6 +151,7 @@ fn filters_decoder() -> decode.Decoder(Filters) {
     failed_only:,
     error_path_only:,
     service_filter:,
+    namespace_filter:,
     min_duration_ms:,
     services:,
     sort_by:,
@@ -233,6 +240,7 @@ pub type Trace {
     short_trace_id: String,
     name: String,
     service_name: String,
+    service_namespace: String,
     operation_name: String,
     started_at_label: String,
     relative_time_label: String,
@@ -253,6 +261,11 @@ fn trace_decoder() -> decode.Decoder(Trace) {
   use short_trace_id <- decode.field("ShortTraceID", decode.string)
   use name <- decode.field("Name", decode.string)
   use service_name <- decode.field("ServiceName", decode.string)
+  use service_namespace <- decode.optional_field(
+    "ServiceNamespace",
+    "",
+    decode.string,
+  )
   use operation_name <- decode.field("OperationName", decode.string)
   use started_at_label <- decode.field("StartedAtLabel", decode.string)
   use relative_time_label <- decode.field("RelativeTimeLabel", decode.string)
@@ -270,6 +283,7 @@ fn trace_decoder() -> decode.Decoder(Trace) {
     short_trace_id:,
     name:,
     service_name:,
+    service_namespace:,
     operation_name:,
     started_at_label:,
     relative_time_label:,
@@ -290,6 +304,8 @@ pub type TraceDetail {
     trace_id: String,
     short_trace_id: String,
     name: String,
+    service_name: String,
+    service_namespace: String,
     started_at_label: String,
     duration_label: String,
     span_count: Int,
@@ -306,6 +322,12 @@ fn trace_detail_decoder() -> decode.Decoder(TraceDetail) {
   use trace_id <- decode.field("TraceID", decode.string)
   use short_trace_id <- decode.field("ShortTraceID", decode.string)
   use name <- decode.field("Name", decode.string)
+  use service_name <- decode.optional_field("ServiceName", "", decode.string)
+  use service_namespace <- decode.optional_field(
+    "ServiceNamespace",
+    "",
+    decode.string,
+  )
   use started_at_label <- decode.field("StartedAtLabel", decode.string)
   use duration_label <- decode.field("DurationLabel", decode.string)
   use span_count <- decode.field("SpanCount", decode.int)
@@ -322,6 +344,8 @@ fn trace_detail_decoder() -> decode.Decoder(TraceDetail) {
     trace_id:,
     short_trace_id:,
     name:,
+    service_name:,
+    service_namespace:,
     started_at_label:,
     duration_label:,
     span_count:,
@@ -347,6 +371,9 @@ fn axis_tick_decoder() -> decode.Decoder(AxisTick) {
 pub type Row {
   Row(
     kind: String,
+    span_kind: String,
+    service_name: String,
+    service_namespace: String,
     span_id: String,
     event_ix: Int,
     short_span_id: String,
@@ -376,6 +403,13 @@ pub type Row {
 
 fn row_decoder() -> decode.Decoder(Row) {
   use kind <- decode.field("Kind", decode.string)
+  use span_kind <- decode.optional_field("SpanKind", "", decode.string)
+  use service_name <- decode.optional_field("ServiceName", "", decode.string)
+  use service_namespace <- decode.optional_field(
+    "ServiceNamespace",
+    "",
+    decode.string,
+  )
   use span_id <- decode.field("SpanID", decode.string)
   use event_ix <- decode.field("EventIX", decode.int)
   use short_span_id <- decode.field("ShortSpanID", decode.string)
@@ -408,6 +442,9 @@ fn row_decoder() -> decode.Decoder(Row) {
   use live_href <- decode.field("LiveHref", decode.string)
   decode.success(Row(
     kind:,
+    span_kind:,
+    service_name:,
+    service_namespace:,
     span_id:,
     event_ix:,
     short_span_id:,
@@ -447,19 +484,41 @@ fn marker_decoder() -> decode.Decoder(Marker) {
 }
 
 pub type Ancestor {
-  Ancestor(name: String, span_id: String, failed: Bool)
+  Ancestor(
+    name: String,
+    span_id: String,
+    failed: Bool,
+    span_kind: String,
+    service_name: String,
+    service_namespace: String,
+  )
 }
 
 fn ancestor_decoder() -> decode.Decoder(Ancestor) {
   use name <- decode.field("Name", decode.string)
   use span_id <- decode.field("SpanID", decode.string)
   use failed <- decode.field("Failed", decode.bool)
-  decode.success(Ancestor(name:, span_id:, failed:))
+  use span_kind <- decode.optional_field("SpanKind", "", decode.string)
+  use service_name <- decode.optional_field("ServiceName", "", decode.string)
+  use service_namespace <- decode.optional_field(
+    "ServiceNamespace",
+    "",
+    decode.string,
+  )
+  decode.success(Ancestor(
+    name:,
+    span_id:,
+    failed:,
+    span_kind:,
+    service_name:,
+    service_namespace:,
+  ))
 }
 
 pub type ItemDetail {
   ItemDetail(
     kind: String,
+    span_kind: String,
     trace_id: String,
     span_id: String,
     short_span_id: String,
@@ -467,6 +526,7 @@ pub type ItemDetail {
     parent_name: String,
     name: String,
     service_name: String,
+    service_namespace: String,
     operation_name: String,
     started_at_label: String,
     ended_at_label: String,
@@ -492,6 +552,7 @@ pub type ItemDetail {
 
 fn item_detail_decoder() -> decode.Decoder(ItemDetail) {
   use kind <- decode.field("Kind", decode.string)
+  use span_kind <- decode.optional_field("SpanKind", "", decode.string)
   use trace_id <- decode.field("TraceID", decode.string)
   use span_id <- decode.field("SpanID", decode.string)
   use short_span_id <- decode.field("ShortSpanID", decode.string)
@@ -499,6 +560,11 @@ fn item_detail_decoder() -> decode.Decoder(ItemDetail) {
   use parent_name <- decode.field("ParentName", decode.string)
   use name <- decode.field("Name", decode.string)
   use service_name <- decode.field("ServiceName", decode.string)
+  use service_namespace <- decode.optional_field(
+    "ServiceNamespace",
+    "",
+    decode.string,
+  )
   use operation_name <- decode.field("OperationName", decode.string)
   use started_at_label <- decode.field("StartedAtLabel", decode.string)
   use ended_at_label <- decode.field("EndedAtLabel", decode.string)
@@ -524,6 +590,7 @@ fn item_detail_decoder() -> decode.Decoder(ItemDetail) {
   use errors <- decode.field("Errors", nullable_list(item_decoder()))
   decode.success(ItemDetail(
     kind:,
+    span_kind:,
     trace_id:,
     span_id:,
     short_span_id:,
@@ -531,6 +598,7 @@ fn item_detail_decoder() -> decode.Decoder(ItemDetail) {
     parent_name:,
     name:,
     service_name:,
+    service_namespace:,
     operation_name:,
     started_at_label:,
     ended_at_label:,

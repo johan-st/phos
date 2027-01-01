@@ -53,6 +53,69 @@ pub fn raw_fixture_projects_to_existing_ui_test() {
   let orphan = project.page(data(), "/dashboard?trace_id=trace-2")
   let assert Some(item) = orphan.selected_item
   item.root |> should.be_true
+  item.service_name |> should.equal("rng")
+  item.service_namespace |> should.equal("")
+}
+
+pub fn span_roles_and_namespace_filters_match_the_same_span_test() {
+  let base = frame()
+  let assert Ok(child) = dict.get(data().spans, #("trace-1", "fail"))
+  list.each(
+    [
+      #(0, "INTERNAL"),
+      #(1, "SERVER"),
+      #(2, "CLIENT"),
+      #(3, "PRODUCER"),
+      #(4, "CONSUMER"),
+      #(99, "UNKNOWN"),
+    ],
+    fn(role) {
+      let updated =
+        raw.Span(..child, kind: role.0, attrs: [
+          raw.Attr("service.name", "string", "jobs", []),
+          raw.Attr("service.namespace", "string", "shop.eu", []),
+        ])
+      let assert Ok(d) =
+        raw.apply(
+          data(),
+          raw.Frame(
+            ..base,
+            kind: "delta",
+            base: 1,
+            seq: 2,
+            upserts: [updated],
+            added: [],
+          ),
+        )
+      let page =
+        project.page(
+          d,
+          "/dashboard?service=jobs&service_namespace=shop.eu&span_id=fail",
+        )
+      let assert Some(item) = page.selected_item
+      item.service_name |> should.equal("jobs")
+      item.service_namespace |> should.equal("shop.eu")
+      item.span_kind |> should.equal(role.1)
+      item.failed |> should.be_true
+      item.overview
+      |> list.contains(p.Attr("service.namespace", "shop.eu"))
+      |> should.be_true
+      item.overview
+      |> list.contains(p.Attr("span kind", role.1))
+      |> should.be_true
+      let assert Some(trace) = page.selected_trace
+      let assert [_, row, event] = trace.rows
+      row.span_kind |> should.equal(role.1)
+      row.kind |> should.equal("span")
+      row.failed |> should.be_true
+      event.kind |> should.equal("event")
+      event.span_kind |> should.equal("")
+      event.service_name |> should.equal("")
+      event.service_namespace |> should.equal("")
+      project.page(d, "/dashboard?service=frontend&service_namespace=shop.eu").traces
+      |> should.equal([])
+    },
+  )
 }
 
 pub fn event_details_are_not_parent_span_details_test() {
@@ -64,6 +127,9 @@ pub fn event_details_are_not_parent_span_details_test() {
       )
     let assert Some(item) = page.selected_item
     item.kind |> should.equal("event")
+    item.span_kind |> should.equal("")
+    item.service_name |> should.equal("")
+    item.service_namespace |> should.equal("")
     item.name |> should.equal("queued")
     item.operation_name |> should.equal("")
     item.failed |> should.be_false

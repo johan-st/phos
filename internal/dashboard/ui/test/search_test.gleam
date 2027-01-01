@@ -5,6 +5,7 @@ import dashboard/search_cache as cache
 import dashboard/spans
 import dashboard/state as s
 import dashboard/tooltip
+import dashboard/view
 import gleam/dict
 import gleam/list
 import gleam/option.{None, Some}
@@ -37,6 +38,7 @@ fn frame() -> search.Frame {
         "t",
         "svc:op",
         "svc",
+        "",
         "op",
         1.0,
         10.0,
@@ -230,6 +232,112 @@ pub fn saved_searches_survive_clear_and_utc_preference_applies_test() {
 @external(javascript, "./fixture_ffi.mjs", "spans")
 fn raw_spans() -> String
 
+pub fn service_identity_survives_trace_changes_and_cached_reload_test() {
+  let assert Ok(raw) = spans.parse(raw_spans())
+  let assert [template, ..] = raw.upserts
+  let attrs = fn(service) {
+    [
+      spans.Attr("service.namespace", "string", "shop", []),
+      spans.Attr("service.name", "string", service, []),
+    ]
+  }
+  let caller =
+    spans.Span(
+      ..template,
+      trace_id: "t",
+      id: "client",
+      parent_id: "",
+      name: "svc.cart.join",
+      kind: 2,
+      start: 0.0,
+      end: 109.0,
+      attrs: attrs("web"),
+      events: [],
+      errors: [],
+      failed: False,
+    )
+  let handler =
+    spans.Span(
+      ..caller,
+      id: "server",
+      parent_id: caller.id,
+      kind: 1,
+      start: 37.0,
+      end: 73.0,
+      attrs: attrs("cart"),
+    )
+  let base = frame()
+  let assert [summary] = base.summaries
+  let summary =
+    search.Trace(..summary, service: "web", service_namespace: "shop")
+  let batch = search.Frame(..base, summaries: [summary])
+  let assert Ok(data) = search.apply(search.empty(), batch)
+  search.parse(search.encode(data)) |> should.equal(Ok(batch))
+  let #(m, _) =
+    s.init(
+      "/dashboard?trace_id=t&span_id=server",
+      "{\"schema_version\":3,\"source\":\"s\"}",
+      dict.new(),
+      390,
+    )
+  let #(m, _) = s.update(m, s.SearchBatch(0, Ok(batch)))
+  let detail =
+    search.Detail("s", "e", "t", "1", summary, [caller, handler], "", True, "")
+  let #(loaded, _) = s.update(m, s.TraceDetail(0, Ok(detail)))
+  let assert s.Available(page) = loaded.content
+  let assert Some(trace) = page.selected_trace
+  let assert [client, server] = trace.rows
+  client.name |> should.equal(server.name)
+  client.duration_label |> should.equal("109.0ms")
+  server.duration_label |> should.equal("36.0ms")
+  let assert Some(item) = page.selected_item
+  let assert [parent, child] = item.ancestry
+  #(parent.span_kind, parent.service_name) |> should.equal(#("CLIENT", "web"))
+  #(child.span_kind, child.service_name) |> should.equal(#("SERVER", "cart"))
+  item.parent_span_id |> should.equal(client.span_id)
+  let html = view.render(loaded) |> element.to_string
+  html |> string.contains("shop.web") |> should.be_true
+  html |> string.contains("shop.cart") |> should.be_true
+  let delta =
+    search.Change(
+      "s",
+      "e",
+      "t",
+      "1",
+      "2",
+      summary,
+      [spans.Span(..handler, kind: 4, attrs: attrs("worker"))],
+      [],
+    )
+  let #(live, commands) = s.update(loaded, s.TraceDelta(0, delta))
+  let assert [s.WriteSearchCache(_, "trace", "t", cached, _, _)] = commands
+  let #(reloaded, _) =
+    s.update(m, s.SearchCacheLoaded(0, "trace", "t", Ok(cached)))
+  list.each([live, reloaded], fn(model) {
+    let assert s.Available(page) = model.content
+    let assert Some(item) = page.selected_item
+    item.span_id |> should.equal("server")
+    item.span_kind |> should.equal("CONSUMER")
+    item.service_name |> should.equal("worker")
+    item.service_namespace |> should.equal("shop")
+    let #(selected, _) = s.update(model, s.Navigate(client.href))
+    let assert s.Available(page) = selected.content
+    let assert Some(item) = page.selected_item
+    item.span_id |> should.equal("client")
+    item.service_name |> should.equal("web")
+    item.span_kind |> should.equal("CLIENT")
+  })
+}
+
+pub fn namespace_filter_is_part_of_the_query_and_cache_key_test() {
+  let #(model, _) = s.update(initial(), s.ServiceChanged("web"))
+  let #(model, _) =
+    s.update(model, s.ExtraChanged("service_namespace", "shop.eu"))
+  let #(filtered, _) = s.update(model, s.ApplyFilters)
+  s.search_route(filtered.route)
+  |> should.equal("/dashboard?service=web&service_namespace=shop.eu")
+}
+
 pub fn trace_display_changes_preserve_local_state_and_chunk_transfer_test() {
   let #(model, _) = s.update(initial(), s.SearchBatch(0, Ok(frame())))
   let assert Ok(raw) = spans.parse(raw_spans())
@@ -359,8 +467,8 @@ pub fn duration_buckets_survive_cache_and_duration_only_deltas_test() {
         duration_bounds: [1.0, 0.0],
         heatmap_max: 2,
         unknown_duration: 1,
-        services: search.Facet([search.FacetValue("svc", 5)], 0),
-        operations: search.Facet([search.FacetValue("op", 4)], 1),
+        services: search.Facet([search.FacetValue("svc", 5, "shop")], 0),
+        operations: search.Facet([search.FacetValue("op", 4, "")], 1),
         bucket_version: 1,
         bucket_width: 100_000,
       ),
@@ -410,8 +518,8 @@ pub fn heatmap_labels_preserve_subminute_intervals_and_duration_units_test() {
 pub fn column_stats_survive_cache_and_hover_without_changing_query_test() {
   let stats =
     search.BucketStats(
-      search.Facet([search.FacetValue("checkout", 3)], 0),
-      search.Facet([search.FacetValue("POST", 2)], 1),
+      search.Facet([search.FacetValue("checkout", 3, "")], 0),
+      search.Facet([search.FacetValue("POST", 2, "")], 1),
       2,
       4.0,
       8.0,
@@ -457,16 +565,8 @@ pub fn column_stats_survive_cache_and_hover_without_changing_query_test() {
   commands |> should.equal([])
   let html = heatmap.render(settled) |> element.to_string
   [
-    "333 ms",
-    "Clipped edge column",
-    "checkout",
-    "POST",
-    "p50",
-    "p95",
-    "p99",
-    "2 timed spans",
-    "1 unknown duration",
-    "Other / unnamed · 1",
+    "333 ms", "Clipped edge column", "checkout", "POST", "p50", "p95", "p99",
+    "2 timed spans", "1 unknown duration", "Other / unnamed · 1",
   ]
   |> list.each(fn(value) { string.contains(html, value) |> should.be_true })
   let #(left, _) = s.update(settled, s.ColumnHover(tooltip.Leave))

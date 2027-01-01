@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
+	"log/slog"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,6 +43,51 @@ func TestExistingArchive(t *testing.T) {
 	}
 	if cp, e := s.Checkpoint(context.Background(), "input"); e != nil || cp.Value != "resume" {
 		t.Fatal(cp, e)
+	}
+}
+
+func TestCorrectionInLegacyNamespaceBucket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-namespace.db")
+	db, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	start := time.Unix(1_730_001_000, 0).UTC()
+	p := phos.Snapshot{TraceID: "original", ID: "span", Name: "web:join", TimeStart: start,
+		Attrs: []slog.Attr{slog.String("service.namespace", "shop")}}
+	ingest := func(span phos.Snapshot) storage.Revision {
+		t.Helper()
+		rev, err := db.Ingest(ctx, storage.Batch{Spans: []phos.Snapshot{span}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	ingest(p)
+	// Older archives stored the attribute on each span but omitted it from the bucket.
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.Exec(`UPDATE dashboard_buckets SET raw=CAST(json_remove(CAST(raw AS TEXT),'$.Namespaces') AS BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	next := p
+	next.TraceID = "new"
+	ingest(next)
+	p.Attrs = []slog.Attr{slog.String("service.namespace", "billing")}
+	rev := ingest(p)
+	q := storage.Query{From: start.UnixMilli(), To: start.Add(time.Minute).UnixMilli()}
+	buckets, err := db.Buckets(ctx, q, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := buckets[0].Stats.Services.Values
+	if len(got) != 2 || got[0].ServiceNamespace != "billing" || got[1].ServiceNamespace != "shop" || got[0].Count != 1 || got[1].Count != 1 {
+		t.Fatalf("correcting an older span changed the new span's service: %+v", got)
 	}
 }
 

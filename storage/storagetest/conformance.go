@@ -159,7 +159,40 @@ func Run(t *testing.T, open func() (storage.Store, error)) {
 		t.Fatal("lost checkpoint", cp, e)
 	}
 	t.Run("ResolvedBucketCorrection", func(t *testing.T) { checkResolvedBucketCorrection(t, s) })
+	t.Run("ServiceNamespace", func(t *testing.T) { checkServiceNamespace(t, s) })
 	t.Run("UnknownDuration", func(t *testing.T) { checkUnknownDuration(t, s) })
+}
+
+func checkServiceNamespace(t *testing.T, s storage.Store) {
+	ctx := t.Context()
+	start := time.Unix(1_730_003_000, 0).UTC()
+	p := phos.Snapshot{
+		TraceID: "namespace", ID: "one", Name: "job:submit",
+		TimeStart: start, TimeEnd: start.Add(time.Millisecond),
+		Attrs: []slog.Attr{slog.String("service.namespace", "shop.eu"), slog.String("service.name", "web")},
+	}
+	first, err := s.Ingest(ctx, storage.Batch{Source: "test", Spans: []phos.Snapshot{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same display label can represent two different resource identities.
+	p.Attrs = []slog.Attr{slog.String("service.namespace", "shop"), slog.String("service.name", "eu.web")}
+	second, err := s.Ingest(ctx, storage.Batch{Source: "test", Spans: []phos.Snapshot{p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := storage.Query{TraceID: p.TraceID, ServiceNamespace: "shop.eu", Operation: p.Name}
+	page, err := s.Search(ctx, q, first)
+	if err != nil || len(page.Summaries) != 1 || page.Summaries[0].Service != "web" || page.Summaries[0].ServiceNamespace != "shop.eu" {
+		t.Fatalf("original identity: %+v, %v", page, err)
+	}
+	if page, err = s.Search(ctx, q, second); err != nil || page.Total != 0 {
+		t.Fatalf("stale namespace: %+v, %v", page, err)
+	}
+	q.ServiceNamespace, q.Service = "shop", "eu.web"
+	if page, err = s.Search(ctx, q, second); err != nil || page.Total != 1 {
+		t.Fatalf("new identity: %+v, %v", page, err)
+	}
 }
 
 func checkUnknownDuration(t *testing.T, s storage.Store) {
